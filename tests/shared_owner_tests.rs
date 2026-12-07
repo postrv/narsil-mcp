@@ -416,6 +416,19 @@ async fn http_attaches_to_existing_owner_and_releases_its_listener() -> Result<(
             .status()
             == 403
     );
+    let dev_origin = client
+        .get(format!("{url}/health"))
+        .header("Origin", "http://localhost:5173")
+        .send()
+        .await?;
+    ensure!(dev_origin.status() == 403);
+    ensure!(client
+        .get(format!("{url}/health"))
+        .header("Origin", &url)
+        .send()
+        .await?
+        .status()
+        .is_success());
     let tools: Value = client
         .get(format!("{url}/tools"))
         .send()
@@ -458,6 +471,19 @@ async fn http_attaches_to_existing_owner_and_releases_its_listener() -> Result<(
     })
     .await?;
     ensure!(editor.metrics().await?["process_id"] == owner);
+    let mut dev = Client::start(
+        &repo,
+        &cache,
+        &["--http", "--http-dev-origin", "--http-port", &port_arg],
+    )?;
+    ensure!(dev.metrics().await?["process_id"] == owner);
+    let response = client
+        .get(format!("{url}/health"))
+        .header("Origin", "http://localhost:5173")
+        .send()
+        .await?;
+    ensure!(response.status().is_success());
+    ensure!(response.headers()["access-control-allow-origin"] == "http://localhost:5173");
     Ok(())
 }
 

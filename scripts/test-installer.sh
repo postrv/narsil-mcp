@@ -21,11 +21,14 @@ check_version() {
     printf 'PASS %s\n' "$name"
 }
 
-check_version formatted $'{\n  "tag_name": "v1.7.1",\n  "draft": false\n}' v1.7.1
-check_version compact '{"tag_name":"v1.7.1","draft":false}' v1.7.1
-check_version whitespace '{"tag_name" :  "v1.7.1"}' v1.7.1
-check_version missing-tag '{"message":"Not Found"}' ''
-check_version failed-request '' '' 22
+release_url="https://github.com/$REPO/releases/tag"
+check_version stable "$release_url/v1.7.1" v1.7.1
+check_version prerelease "$release_url/v1.8.0-rc.2" v1.8.0-rc.2
+check_version wrong-repo 'https://github.com/example/other/releases/tag/v9.9.9' ''
+check_version invalid-tag "$release_url/v1.2" ''
+check_version unexpected-path "$release_url/v1.2.3/other" ''
+check_version missing-release '' ''
+check_version failed-request "$release_url/v1.7.1" '' 22
 
 # Stub installation and exercise the actual main control flow.
 (
@@ -33,13 +36,17 @@ check_version failed-request '' '' 22
     get_latest_version() { echo v1.8.0; }
     configure_path() { :; }
     configure_ide() { :; }
-    install_binary() {
-        test "$1" = windows-x86_64
+    work=$(mktemp -d)
+    trap 'rm -rf -- "$work"' EXIT
+    LOCALAPPDATA="$work"
+    curl() { printf '%s' "$2" > "$work/request"; return 22; }
+    install_from_source() {
+        test "$2" = v1.8.0
         test "$IS_WINDOWS" = true
         test "$BINARY_NAME" = narsil-mcp.exe
     }
-    LOCALAPPDATA=/fixture
     main >/dev/null
+    test "$(cat "$work/request")" = "https://github.com/$REPO/releases/download/v1.8.0/narsil-mcp-v1.8.0-windows-x86_64.zip"
     test "$(ask_features <<<2)" = frontend
 )
 
@@ -70,7 +77,11 @@ check_version failed-request '' '' 22
         exit 1
     fi
     test "$(cat "$INSTALL_DIR/narsil-mcp")" = 'previous command'
-    (cd "$work/release" && shasum -a 256 "$archive" > "$archive.sha256")
+    digest=$(shasum -a 256 "$work/release/$archive" | cut -d ' ' -f 1 | tr '[:lower:]' '[:upper:]')
+    # Accept a digest-only sidecar with CRLF, or with no trailing newline.
+    printf '%s\r\n' "$digest" > "$work/release/$archive.sha256"
+    install_binary linux-x86_64 "v$version" >/dev/null
+    printf '%s' "$digest" > "$work/release/$archive.sha256"
     install_binary linux-x86_64 "v$version" >/dev/null
     test "$("$INSTALL_DIR/narsil-mcp" --version)" = "narsil-mcp $version"
     printf 'PASS verified archive and preserved previous command on failure\n'

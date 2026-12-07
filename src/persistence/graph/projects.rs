@@ -1,8 +1,11 @@
 //! Storage routing and query views for the owner's active project set.
 
 use super::*;
+#[cfg(feature = "native")]
 use anyhow::Context;
-use oxigraph::model::BlankNode;
+use oxigraph::model::{BlankNode, GraphNameRef, NamedNodeRef, NamedOrBlankNodeRef, TermRef};
+use oxigraph::store::QuadIter;
+#[cfg(feature = "native")]
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
@@ -33,6 +36,7 @@ impl SourceBlankNodes {
     }
 }
 
+#[cfg(feature = "native")]
 fn graph_path(cache: &Path, roots: &[&Path]) -> PathBuf {
     let mut digest = Sha256::new();
     for root in roots {
@@ -54,6 +58,7 @@ impl KnowledgeGraph {
         }
     }
 
+    #[cfg(feature = "native")]
     pub(crate) fn open_projects(
         default_cache: &Path,
         roots: &[PathBuf],
@@ -146,6 +151,7 @@ impl KnowledgeGraph {
         Ok(view)
     }
 
+    #[cfg(feature = "native")]
     pub(crate) fn replace_root_index<'a>(
         &self,
         root: &Path,
@@ -169,6 +175,7 @@ impl KnowledgeGraph {
     // An explicit database can serve unrelated root groups at different times.
     // Keep the first public repository name for compatibility and bind subsequent
     // collisions to their canonical root.
+    #[cfg(feature = "native")]
     fn explicit_project_name(&self, root: &Path, requested: &str) -> Result<String> {
         let identity = Sha256::digest(root.as_os_str().as_encoded_bytes());
         let subject = NamedNode::new(format!("urn:narsil:project:{identity:x}"))?;
@@ -215,6 +222,7 @@ impl KnowledgeGraph {
         Ok(name)
     }
 
+    #[cfg(feature = "native")]
     fn migrate_imports(&self, path: &Path) -> Result<()> {
         let id = Sha256::digest(path.as_os_str().as_encoded_bytes());
         let marker = Quad::new(
@@ -229,7 +237,8 @@ impl KnowledgeGraph {
         let old = Store::open_read_only(path)
             .with_context(|| format!("Cannot read legacy graph {}", path.display()))?;
         let mut tx = self.store.start_transaction()?;
-        let generated = Self::generated_facts(&old, None)?;
+        let generated =
+            Self::generated_facts(|s, p, o, g| old.quads_for_pattern(s, p, o, g), None)?;
         let metadata = GraphName::NamedNode(Self::narsil_node("indexMetadata"));
         let mut blanks = SourceBlankNodes::default();
         for name in old.named_graphs() {
@@ -258,8 +267,13 @@ impl KnowledgeGraph {
 
     /// Follow the exact links emitted by RepositoryTransformer and SymbolTransformer.
     /// Leave unrelated triples on the same repository, file and symbol untouched.
-    pub(super) fn generated_facts(
-        store: &Store,
+    pub(super) fn generated_facts<'a>(
+        query: impl Fn(
+            Option<NamedOrBlankNodeRef<'_>>,
+            Option<NamedNodeRef<'_>>,
+            Option<TermRef<'_>>,
+            Option<GraphNameRef<'_>>,
+        ) -> QuadIter<'a>,
         only_repo: Option<&NamedNode>,
     ) -> Result<HashSet<Quad>> {
         let mut generated = HashSet::new();
@@ -268,8 +282,8 @@ impl KnowledgeGraph {
         let defines = Self::narsil_node("definesSymbol");
         let file_path = Self::narsil_node("filePath");
         let name = Self::narsil_node("name");
-        let default = Some(oxigraph::model::GraphNameRef::DefaultGraph);
-        for repo_type in store.quads_for_pattern(
+        let default = Some(GraphNameRef::DefaultGraph);
+        for repo_type in query(
             only_repo.map(|r| r.as_ref().into()),
             Some(vocab::rdf::TYPE),
             Some(class.as_ref().into()),
@@ -285,24 +299,17 @@ impl KnowledgeGraph {
             if repo_id.contains('/') {
                 continue;
             }
-            for fact in
-                store.quads_for_pattern(Some(repo_type.subject.as_ref()), None, None, default)
-            {
+            for fact in query(Some(repo_type.subject.as_ref()), None, None, default) {
                 let fact = fact?;
                 if fact.predicate == contains {
                     if let Term::NamedNode(file) = &fact.object {
-                        for file_fact in
-                            store.quads_for_pattern(Some(file.as_ref().into()), None, None, default)
-                        {
+                        for file_fact in query(Some(file.as_ref().into()), None, None, default) {
                             let file_fact = file_fact?;
                             if file_fact.predicate == defines {
                                 if let Term::NamedNode(symbol) = &file_fact.object {
-                                    for symbol_fact in store.quads_for_pattern(
-                                        Some(symbol.as_ref().into()),
-                                        None,
-                                        None,
-                                        default,
-                                    ) {
+                                    for symbol_fact in
+                                        query(Some(symbol.as_ref().into()), None, None, default)
+                                    {
                                         let symbol_fact = symbol_fact?;
                                         if Self::is_generated_symbol_fact(&symbol_fact) {
                                             generated.insert(symbol_fact);
@@ -330,7 +337,7 @@ impl KnowledgeGraph {
         }
         let metadata = Self::narsil_node("indexMetadata");
         let predicate = Self::narsil_node("indexGeneration");
-        for marker in store.quads_for_pattern(
+        for marker in query(
             only_repo.map(|r| r.as_ref().into()),
             Some(predicate.as_ref()),
             None,

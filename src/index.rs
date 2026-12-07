@@ -606,6 +606,12 @@ impl CodeIntelEngine {
         root.to_string_lossy().into_owned()
     }
 
+    fn project_key(&self, repo: &str) -> Result<String> {
+        let path = self.get_repo_path(repo)?;
+        let root = self.owning_root(&path).context("Unknown project")?;
+        Ok(self.repo_key(root))
+    }
+
     fn owning_root(&self, path: &Path) -> Option<&PathBuf> {
         self.repo_paths
             .iter()
@@ -1300,52 +1306,31 @@ impl CodeIntelEngine {
     }
 
     fn get_repo_path(&self, name: &str) -> Result<PathBuf> {
-        // Check for empty/missing repo parameter
         if name.is_empty() {
-            let repo_names: Vec<_> = self.repos.iter().map(|r| r.key().clone()).collect();
-            if repo_names.is_empty() {
-                return Err(anyhow!(
-                    "Missing required 'repo' parameter. No repositories are indexed yet. \
-                     Use --repos flag when starting the server."
-                ));
-            }
-            return Err(anyhow!(
-                "Missing required 'repo' parameter. Available repositories: {}. \
-                 Use list_repos to see all indexed repositories.",
-                repo_names.join(", ")
-            ));
+            return Err(self.repo_not_found_error(name));
         }
-
         if let Some((root, _)) = self.projects.get_key_value(Path::new(name)) {
             return Ok(root.clone());
         }
-        // A project path may be an alias or a contained directory. Always resolve
-        // filesystem components before deciding which registered root owns it.
-        if Path::new(name).components().count() > 1 {
-            if let Ok(path) = crate::persist::canonicalize_repository(Path::new(name)) {
-                if self.owning_root(&path).is_some() {
-                    return Ok(path);
-                }
-            }
-        }
-
         // A registered name is available even before its first publication.
         if let Some(repo) = self.repos.get(name) {
             return Ok(repo.path.clone());
         }
-        self.repo_paths
+        let mut named_roots = self
+            .repo_paths
             .iter()
-            .find(|root| self.repo_key(root) == name)
-            .cloned()
-            .ok_or_else(|| {
-                let repo_names: Vec<_> = self.repos.iter().map(|r| r.key().clone()).collect();
-                anyhow!(
-                    "Repository '{}' not found. Available repositories: {}. \
-                 Use list_repos to see all indexed repositories.",
-                    name,
-                    repo_names.join(", ")
-                )
-            })
+            .filter(|root| root.file_name() == Some(name.as_ref()));
+        if let (Some(root), None) = (named_roots.next(), named_roots.next()) {
+            return Ok(root.clone());
+        }
+        // Prefer registered names. Relative paths, symlinks and subdirectories
+        // must resolve inside a registered checkout before an index is selected.
+        if let Ok(path) = crate::persist::canonicalize_repository(Path::new(name)) {
+            if self.owning_root(&path).is_some() {
+                return Ok(path);
+            }
+        }
+        Err(self.repo_not_found_error(name))
     }
 
     /// Get a reference to the engine options
@@ -1637,14 +1622,17 @@ impl CodeIntelEngine {
         context_lines: usize,
     ) -> Result<String> {
         let repo_path = self.get_repo_path(repo)?;
+        let owner = self.owning_root(&repo_path).context("Unknown project")?;
+        let prefix = repo_path.strip_prefix(owner)?;
         let symbols = self
             .symbols
-            .get(repo)
+            .get(&self.repo_key(owner))
             .ok_or_else(|| self.repo_not_found_error(repo))?;
 
         // Find matching symbol
         let symbol = symbols
             .iter()
+            .filter(|symbol| Path::new(&symbol.file_path).starts_with(prefix))
             .find(|s| s.name == symbol_name || s.qualified_name.as_deref() == Some(symbol_name))
             .ok_or_else(|| {
                 anyhow!(
@@ -1654,7 +1642,7 @@ impl CodeIntelEngine {
                 )
             })?;
 
-        let file_path = validate_path(&repo_path, &symbol.file_path)?;
+        let file_path = validate_path(owner, &symbol.file_path)?;
         let content = std::fs::read_to_string(&file_path).context("Failed to read file")?;
 
         let lines: Vec<&str> = content.lines().collect();
@@ -1771,7 +1759,7 @@ impl CodeIntelEngine {
                 let rel_path = rel_path.to_string_lossy();
 
                 // Skip test files if exclude_tests is enabled
-                if exclude_tests && is_test_file(&rel_path) {
+                if exclude_tests && is_test_file(path) {
                     continue;
                 }
 
@@ -1944,7 +1932,7 @@ impl CodeIntelEngine {
         // This way we don't block the full LSP timeout (1.5s) if text search is ready
         let lsp_result = tokio::time::timeout(
             std::time::Duration::from_millis(500),
-            self.lsp_search_references(repo, symbol, &repo_path),
+            self.lsp_search_references(symbol, &repo_path),
         )
         .await;
 
@@ -1982,16 +1970,20 @@ impl CodeIntelEngine {
     /// LSP-based reference search (can be slow, async)
     async fn lsp_search_references(
         &self,
-        repo: &str,
         symbol: &str,
         repo_path: &Path,
     ) -> Option<Vec<(String, usize, String)>> {
         let lsp = self.lsp_manager.as_ref()?;
-        let symbol_entry = self.symbols.get(repo)?;
+        let owner = self.owning_root(repo_path)?;
+        let prefix = repo_path.strip_prefix(owner).ok()?;
+        let symbol_entry = self.symbols.get(&self.repo_key(owner))?;
 
-        for sym in symbol_entry.iter() {
+        for sym in symbol_entry
+            .iter()
+            .filter(|s| Path::new(&s.file_path).starts_with(prefix))
+        {
             if sym.name == symbol || sym.qualified_name.as_deref() == Some(symbol) {
-                let file_path = match validate_path(repo_path, &sym.file_path) {
+                let file_path = match validate_path(owner, &sym.file_path) {
                     Ok(p) => p,
                     Err(_) => continue,
                 };
@@ -2253,6 +2245,15 @@ impl CodeIntelEngine {
 
     // === Git Integration Methods ===
 
+    fn git_for_project(
+        &self,
+        repo: &str,
+    ) -> Result<dashmap::mapref::one::Ref<'_, String, GitRepo>> {
+        self.git_repos
+            .get(&self.project_key(repo)?)
+            .ok_or_else(|| anyhow!("Git not available for {}. Enable with --git flag.", repo))
+    }
+
     /// Get git blame for a file
     pub async fn get_blame(
         &self,
@@ -2262,17 +2263,12 @@ impl CodeIntelEngine {
         end_line: Option<usize>,
     ) -> Result<String> {
         let repo_path = self.get_repo_path(repo)?;
-        // Validate path to prevent traversal attacks
-        validate_path(&repo_path, path)?;
-
-        let git_repo = self
-            .git_repos
-            .get(repo)
-            .ok_or_else(|| anyhow!("Git not available for {}. Enable with --git flag.", repo))?;
+        let git_repo = self.git_for_project(repo)?;
+        let path = git_file_argument(&git_repo, &repo_path, path)?;
 
         let blame = match (start_line, end_line) {
-            (Some(start), Some(end)) => git_repo.blame_range(path, start, end)?,
-            _ => git_repo.blame(path)?,
+            (Some(start), Some(end)) => git_repo.blame_range(&path, start, end)?,
+            _ => git_repo.blame(&path)?,
         };
 
         Ok(git_repo.blame_markdown(&blame))
@@ -2286,15 +2282,10 @@ impl CodeIntelEngine {
         max_commits: usize,
     ) -> Result<String> {
         let repo_path = self.get_repo_path(repo)?;
-        // Validate path to prevent traversal attacks
-        validate_path(&repo_path, path)?;
+        let git_repo = self.git_for_project(repo)?;
+        let path = git_file_argument(&git_repo, &repo_path, path)?;
 
-        let git_repo = self
-            .git_repos
-            .get(repo)
-            .ok_or_else(|| anyhow!("Git not available for {}. Enable with --git flag.", repo))?;
-
-        let history = git_repo.file_history(path, max_commits)?;
+        let history = git_repo.file_history(&path, max_commits)?;
         Ok(git_repo.history_markdown(&history))
     }
 
@@ -2307,15 +2298,10 @@ impl CodeIntelEngine {
         max_commits: usize,
     ) -> Result<String> {
         let repo_path = self.get_repo_path(repo)?;
-        // Validate path to prevent traversal attacks
-        validate_path(&repo_path, path)?;
+        let git_repo = self.git_for_project(repo)?;
+        let path = git_file_argument(&git_repo, &repo_path, path)?;
 
-        let git_repo = self
-            .git_repos
-            .get(repo)
-            .ok_or_else(|| anyhow!("Git not available for {}. Enable with --git flag.", repo))?;
-
-        let history = git_repo.symbol_history(path, symbol, max_commits)?;
+        let history = git_repo.symbol_history(&path, symbol, max_commits)?;
         Ok(git_repo.history_markdown(&history))
     }
 
@@ -2327,17 +2313,12 @@ impl CodeIntelEngine {
         path: Option<&str>,
     ) -> Result<String> {
         let repo_path = self.get_repo_path(repo)?;
-        // Validate path to prevent traversal attacks
-        if let Some(p) = path {
-            validate_path(&repo_path, p)?;
-        }
+        let git_repo = self.git_for_project(repo)?;
 
-        let git_repo = self
-            .git_repos
-            .get(repo)
-            .ok_or_else(|| anyhow!("Git not available for {}. Enable with --git flag.", repo))?;
-
-        let diff = git_repo.commit_diff(commit, path)?;
+        let selected = path
+            .map(|p| git_file_argument(&git_repo, &repo_path, p))
+            .transpose()?;
+        let diff = git_repo.commit_diff(commit, selected.as_deref())?;
 
         let mut output = String::new();
         output.push_str(&format!("# Commit Diff: `{}`\n\n", commit));
@@ -2353,10 +2334,7 @@ impl CodeIntelEngine {
 
     /// Get current branch and repository status
     pub async fn get_branch_info(&self, repo: &str) -> Result<String> {
-        let git_repo = self
-            .git_repos
-            .get(repo)
-            .ok_or_else(|| anyhow!("Git not available for {}. Enable with --git flag.", repo))?;
+        let git_repo = self.git_for_project(repo)?;
 
         let branch = git_repo.current_branch()?;
         let modified = git_repo.modified_files()?;
@@ -2380,10 +2358,7 @@ impl CodeIntelEngine {
 
     /// Get list of modified files in working tree
     pub async fn get_modified_files(&self, repo: &str) -> Result<String> {
-        let git_repo = self
-            .git_repos
-            .get(repo)
-            .ok_or_else(|| anyhow!("Git not available for {}. Enable with --git flag.", repo))?;
+        let git_repo = self.git_for_project(repo)?;
 
         let modified = git_repo.modified_files()?;
 
@@ -2420,8 +2395,19 @@ impl CodeIntelEngine {
             } else {
                 vec![specific.to_string()]
             }
-        } else if let Some(git_repo) = self.git_repos.get(repo) {
-            git_repo.modified_files().unwrap_or_default()
+        } else if let Some(git_repo) = self.git_repos.get(&self.project_key(repo)?) {
+            let scope = self.get_repo_path(repo)?;
+            let prefix = scope.strip_prefix(git_repo.worktree())?;
+            git_repo
+                .modified_files()?
+                .iter()
+                .filter_map(|file| {
+                    Path::new(file)
+                        .strip_prefix(prefix)
+                        .ok()
+                        .map(|path| path.to_string_lossy().into_owned())
+                })
+                .collect()
         } else {
             output.push_str(
                 "Git is not enabled. Pass `path` to review a file, or start with `--git`.\n",
@@ -2571,10 +2557,7 @@ impl CodeIntelEngine {
 
     /// Get recent changes across the repository
     pub async fn get_recent_changes(&self, repo: &str, days: u32) -> Result<String> {
-        let git_repo = self
-            .git_repos
-            .get(repo)
-            .ok_or_else(|| anyhow!("Git not available for {}. Enable with --git flag.", repo))?;
+        let git_repo = self.git_for_project(repo)?;
 
         let changes = git_repo.recent_changes(days)?;
 
@@ -2603,10 +2586,7 @@ impl CodeIntelEngine {
         days: u32,
         _min_complexity: Option<usize>,
     ) -> Result<String> {
-        let git_repo = self
-            .git_repos
-            .get(repo)
-            .ok_or_else(|| anyhow!("Git not available for {}. Enable with --git flag.", repo))?;
+        let git_repo = self.git_for_project(repo)?;
 
         let freq = git_repo.change_frequency(days)?;
 
@@ -2630,22 +2610,15 @@ impl CodeIntelEngine {
     /// Get contributors to a file or repository
     pub async fn get_contributors(&self, repo: &str, path: Option<&str>) -> Result<String> {
         let repo_path = self.get_repo_path(repo)?;
-        // Validate path to prevent traversal attacks
-        if let Some(p) = path {
-            validate_path(&repo_path, p)?;
-        }
-
-        let git_repo = self
-            .git_repos
-            .get(repo)
-            .ok_or_else(|| anyhow!("Git not available for {}. Enable with --git flag.", repo))?;
+        let git_repo = self.git_for_project(repo)?;
 
         let mut output = String::new();
 
         match path {
             Some(p) => {
                 output.push_str(&format!("# Contributors to `{}`\n\n", p));
-                let contributors = git_repo.file_contributors(p)?;
+                let path = git_file_argument(&git_repo, &repo_path, p)?;
+                let contributors = git_repo.file_contributors(&path)?;
 
                 if contributors.is_empty() {
                     output.push_str("*No contributors found for this file.*\n");
@@ -2787,16 +2760,7 @@ impl CodeIntelEngine {
 
     fn search_scope(&self, repo: Option<&str>) -> Result<Option<String>> {
         repo.filter(|name| !name.is_empty())
-            .map(|name| {
-                let path = self.get_repo_path(name)?;
-                let root = self
-                    .repo_paths
-                    .iter()
-                    .filter(|r| path.starts_with(r))
-                    .max_by_key(|r| r.components().count())
-                    .ok_or_else(|| self.repo_not_found_error(name))?;
-                Ok(self.repo_key(root))
-            })
+            .map(|name| self.project_key(name))
             .transpose()
     }
 
@@ -3196,7 +3160,7 @@ impl CodeIntelEngine {
             output.push_str("\n```\n\n");
         }
 
-        if results.len() <= 1 {
+        if results.is_empty() {
             output.push_str("*No similar code found.*\n");
         }
 
@@ -3204,6 +3168,20 @@ impl CodeIntelEngine {
     }
 
     // === Call Graph Methods ===
+
+    fn call_graph_for_project(
+        &self,
+        repo: &str,
+    ) -> Result<dashmap::mapref::one::Ref<'_, String, CallGraph>> {
+        self.call_graphs
+            .get(&self.project_key(repo)?)
+            .ok_or_else(|| {
+                anyhow!(
+                    "Call graph not available for {}. Enable with --call-graph flag.",
+                    repo
+                )
+            })
+    }
 
     /// Get the call graph for a function
     ///
@@ -3215,6 +3193,8 @@ impl CodeIntelEngine {
         _depth: usize,
         _exclude_tests: Option<bool>,
     ) -> Result<String> {
+        let project = self.project_key(repo)?;
+        let repo = project.as_str();
         // Note: exclude_tests filtering would require call graph regeneration
         // For now, the parameter is accepted but filtering happens at source
 
@@ -3234,12 +3214,7 @@ impl CodeIntelEngine {
             }
         }
 
-        let call_graph = self.call_graphs.get(repo).ok_or_else(|| {
-            anyhow!(
-                "Call graph not available for {}. Enable with --call-graph flag.",
-                repo
-            )
-        })?;
+        let call_graph = self.call_graph_for_project(repo)?;
 
         // Empty string means show summary (None), otherwise look up specific function
         let func_option = if function.is_empty() {
@@ -3267,13 +3242,7 @@ impl CodeIntelEngine {
         max_depth: usize,
         _exclude_tests: Option<bool>,
     ) -> Result<String> {
-        // Note: exclude_tests filtering would require call graph regeneration
-        let call_graph = self.call_graphs.get(repo).ok_or_else(|| {
-            anyhow!(
-                "Call graph not available for {}. Enable with --call-graph flag.",
-                repo
-            )
-        })?;
+        let call_graph = self.call_graph_for_project(repo)?;
 
         let mut output = String::new();
         output.push_str(&format!("# Callers of `{}`\n\n", function));
@@ -3317,13 +3286,7 @@ impl CodeIntelEngine {
         max_depth: usize,
         _exclude_tests: Option<bool>,
     ) -> Result<String> {
-        // Note: exclude_tests filtering would require call graph regeneration
-        let call_graph = self.call_graphs.get(repo).ok_or_else(|| {
-            anyhow!(
-                "Call graph not available for {}. Enable with --call-graph flag.",
-                repo
-            )
-        })?;
+        let call_graph = self.call_graph_for_project(repo)?;
 
         let mut output = String::new();
         output.push_str(&format!("# Callees of `{}`\n\n", function));
@@ -3360,12 +3323,7 @@ impl CodeIntelEngine {
 
     /// Find the call path between two functions
     pub async fn find_call_path(&self, repo: &str, from: &str, to: &str) -> Result<String> {
-        let call_graph = self.call_graphs.get(repo).ok_or_else(|| {
-            anyhow!(
-                "Call graph not available for {}. Enable with --call-graph flag.",
-                repo
-            )
-        })?;
+        let call_graph = self.call_graph_for_project(repo)?;
 
         let mut output = String::new();
         output.push_str(&format!("# Call Path: `{}` â†’ `{}`\n\n", from, to));
@@ -3390,12 +3348,7 @@ impl CodeIntelEngine {
 
     /// Get complexity metrics for a function
     pub async fn get_complexity(&self, repo: &str, function: &str) -> Result<String> {
-        let call_graph = self.call_graphs.get(repo).ok_or_else(|| {
-            anyhow!(
-                "Call graph not available for {}. Enable with --call-graph flag.",
-                repo
-            )
-        })?;
+        let call_graph = self.call_graph_for_project(repo)?;
 
         let mut output = String::new();
         output.push_str(&format!("# Complexity Metrics: `{}`\n\n", function));
@@ -3446,13 +3399,7 @@ impl CodeIntelEngine {
         min_connections: usize,
         _exclude_tests: Option<bool>,
     ) -> Result<String> {
-        // Note: exclude_tests filtering would require call graph regeneration
-        let call_graph = self.call_graphs.get(repo).ok_or_else(|| {
-            anyhow!(
-                "Call graph not available for {}. Enable with --call-graph flag.",
-                repo
-            )
-        })?;
+        let call_graph = self.call_graph_for_project(repo)?;
 
         let default_limit = 50;
         let hotspots = call_graph.get_hotspots_limited(min_connections, default_limit);
@@ -3649,14 +3596,19 @@ impl CodeIntelEngine {
 
         // Fallback to tree-sitter symbols
         output.push_str("## Symbol Information (tree-sitter)\n\n");
+        let owner = self.owning_root(&repo_path).context("Unknown project")?;
+        let relative = file_path.strip_prefix(owner)?;
         let symbols = self
             .symbols
-            .get(repo)
+            .get(&self.repo_key(owner))
             .ok_or_else(|| self.repo_not_found_error(repo))?;
 
         // Find symbol at this location
         for symbol in symbols.iter() {
-            if symbol.file_path == path && line >= symbol.start_line && line <= symbol.end_line {
+            if Path::new(&symbol.file_path) == relative
+                && line >= symbol.start_line
+                && line <= symbol.end_line
+            {
                 output.push_str(&format!("**Symbol**: {}\n", symbol.name));
                 output.push_str(&format!("**Kind**: {:?}\n", symbol.kind));
                 if let Some(sig) = &symbol.signature {
@@ -3785,8 +3737,13 @@ impl CodeIntelEngine {
         if line > 0 && line <= lines.len() {
             let source_line = lines[line - 1];
             // Try to find a symbol at or near the character position
-            if let Some(symbols) = self.symbols.get(repo) {
-                for symbol in symbols.iter() {
+            let owner = self.owning_root(&repo_path).context("Unknown project")?;
+            let prefix = repo_path.strip_prefix(owner)?;
+            if let Some(symbols) = self.symbols.get(&self.repo_key(owner)) {
+                for symbol in symbols
+                    .iter()
+                    .filter(|s| Path::new(&s.file_path).starts_with(prefix))
+                {
                     if source_line.contains(&symbol.name) {
                         output.push_str(&format!(
                             "Possible match: **{}** at `{}:{}` ({:?})\n",
@@ -3960,12 +3917,8 @@ impl CodeIntelEngine {
 
     /// Get control flow graph for a specific function
     pub async fn get_control_flow(&self, repo: &str, path: &str, function: &str) -> Result<String> {
-        let repo_meta = self
-            .repos
-            .get(repo)
-            .ok_or_else(|| anyhow!("Repository '{}' not found", repo))?;
-
-        let full_path = validate_path(&repo_meta.path, path)?;
+        let repo_path = self.get_repo_path(repo)?;
+        let full_path = validate_path(&repo_path, path)?;
         let content = std::fs::read_to_string(&full_path).context("Failed to read file")?;
 
         // Parse the file
@@ -4017,12 +3970,8 @@ impl CodeIntelEngine {
             return Ok(format!("# Dead Code Analysis: `{}`\n\nSkipped: test file (use exclude_tests=false to include)", path));
         }
 
-        let repo_meta = self
-            .repos
-            .get(repo)
-            .ok_or_else(|| anyhow!("Repository '{}' not found", repo))?;
-
-        let full_path = validate_path(&repo_meta.path, path)?;
+        let repo_path = self.get_repo_path(repo)?;
+        let full_path = validate_path(&repo_path, path)?;
         let content = std::fs::read_to_string(&full_path).context("Failed to read file")?;
 
         let parsed = self.parser.parse_file(&full_path, &content)?;
@@ -4050,12 +3999,8 @@ impl CodeIntelEngine {
 
     /// Get data flow analysis for a specific function
     pub async fn get_data_flow(&self, repo: &str, path: &str, function: &str) -> Result<String> {
-        let repo_meta = self
-            .repos
-            .get(repo)
-            .ok_or_else(|| anyhow!("Repository '{}' not found", repo))?;
-
-        let full_path = validate_path(&repo_meta.path, path)?;
+        let repo_path = self.get_repo_path(repo)?;
+        let full_path = validate_path(&repo_path, path)?;
         let content = std::fs::read_to_string(&full_path).context("Failed to read file")?;
 
         let parsed = self.parser.parse_file(&full_path, &content)?;
@@ -4081,12 +4026,8 @@ impl CodeIntelEngine {
         path: &str,
         function: &str,
     ) -> Result<String> {
-        let repo_meta = self
-            .repos
-            .get(repo)
-            .ok_or_else(|| anyhow!("Repository '{}' not found", repo))?;
-
-        let full_path = validate_path(&repo_meta.path, path)?;
+        let repo_path = self.get_repo_path(repo)?;
+        let full_path = validate_path(&repo_path, path)?;
         let content = std::fs::read_to_string(&full_path).context("Failed to read file")?;
 
         let parsed = self.parser.parse_file(&full_path, &content)?;
@@ -4144,12 +4085,8 @@ impl CodeIntelEngine {
             return Ok(format!("# Uninitialized Variable Analysis: `{}`\n\nSkipped: test file (use exclude_tests=false to include)", path));
         }
 
-        let repo_meta = self
-            .repos
-            .get(repo)
-            .ok_or_else(|| anyhow!("Repository '{}' not found", repo))?;
-
-        let full_path = validate_path(&repo_meta.path, path)?;
+        let repo_path = self.get_repo_path(repo)?;
+        let full_path = validate_path(&repo_path, path)?;
         let content = std::fs::read_to_string(&full_path).context("Failed to read file")?;
 
         let parsed = self.parser.parse_file(&full_path, &content)?;
@@ -4216,12 +4153,8 @@ impl CodeIntelEngine {
             return Ok(format!("# Dead Store Analysis: `{}`\n\nSkipped: test file (use exclude_tests=false to include)", path));
         }
 
-        let repo_meta = self
-            .repos
-            .get(repo)
-            .ok_or_else(|| anyhow!("Repository '{}' not found", repo))?;
-
-        let full_path = validate_path(&repo_meta.path, path)?;
+        let repo_path = self.get_repo_path(repo)?;
+        let full_path = validate_path(&repo_path, path)?;
         let content = std::fs::read_to_string(&full_path).context("Failed to read file")?;
 
         let parsed = self.parser.parse_file(&full_path, &content)?;
@@ -4447,12 +4380,8 @@ impl CodeIntelEngine {
     ) -> Result<String> {
         use crate::chunking::{AstChunker, ChunkerConfig, ChunkingStats};
 
-        let repo_meta = self
-            .repos
-            .get(repo)
-            .ok_or_else(|| anyhow!("Repository '{}' not found", repo))?;
-
-        let full_path = validate_path(&repo_meta.path, path)?;
+        let repo_path = self.get_repo_path(repo)?;
+        let full_path = validate_path(&repo_path, path)?;
         let content = std::fs::read_to_string(&full_path).context("Failed to read file")?;
 
         let config = ChunkerConfig {
@@ -5146,7 +5075,9 @@ impl CodeIntelEngine {
             is_security_exemplar_file, is_test_file, strip_inline_test_code,
         };
         let root = self.get_repo_path(repo)?;
-        let key = self.repo_key(&root);
+        let owner = self.owning_root(&root).context("Unknown project")?;
+        let prefix = root.strip_prefix(owner)?;
+        let key = self.repo_key(owner);
         let metadata = self
             .repos
             .get(&key)
@@ -5155,10 +5086,16 @@ impl CodeIntelEngine {
             .map(Path::new)
             .map(|p| p.strip_prefix(&root).unwrap_or(p));
         let in_scope = |relative: &Path, file: &str| {
-            eligible(file)
-                && filter.is_none_or(|filter| relative.starts_with(filter))
-                && !(exclude_tests && is_test_file(file))
-                && !is_security_exemplar_file(file)
+            if !eligible(file) || filter.is_some_and(|filter| !relative.starts_with(filter)) {
+                return false;
+            }
+            let project_path = if prefix.as_os_str().is_empty() {
+                std::borrow::Cow::Borrowed(file)
+            } else {
+                std::borrow::Cow::Owned(prefix.join(relative).to_string_lossy().replace('\\', "/"))
+            };
+            !(exclude_tests && is_test_file(&project_path)
+                || is_security_exemplar_file(&project_path))
         };
         let mut coverage = String::new();
         if metadata.truncated {
@@ -5169,7 +5106,11 @@ impl CodeIntelEngine {
                 "Coverage incomplete: last refresh failed: {error}\n"
             ));
         }
-        for path in &metadata.skipped_files {
+        for path in metadata
+            .skipped_files
+            .iter()
+            .filter_map(|p| p.strip_prefix(prefix).ok())
+        {
             let file = path.to_string_lossy().replace('\\', "/");
             if in_scope(path, &file) {
                 coverage.push_str(&format!(
@@ -6245,33 +6186,38 @@ impl CodeIntelEngine {
         use crate::incremental::ExportedSymbol;
 
         let repo_path = self.get_repo_path(repo_name)?;
-        let symbols = self
-            .symbols
-            .get(repo_name)
-            .map(|s| s.clone())
-            .unwrap_or_default();
-
+        let owner = self.owning_root(&repo_path).context("Unknown project")?;
+        let prefix = repo_path.strip_prefix(owner)?;
         let mut resolver = self.import_resolver(&repo_path, false);
         let mut exports: HashMap<_, Vec<_>> = resolver
             .get_imports()
             .keys()
             .map(|path| (path.clone(), Vec::new()))
             .collect();
-        for symbol in symbols {
+        let symbols = self
+            .symbols
+            .get(&self.repo_key(owner))
+            .ok_or_else(|| self.repo_not_found_error(repo_name))?;
+
+        for symbol in symbols
+            .iter()
+            .filter(|s| Path::new(&s.file_path).starts_with(prefix))
+        {
             if symbol.signature.as_deref().is_some_and(|signature| {
                 signature.trim_start().starts_with("pub ") || signature.contains("export ")
             }) {
                 exports
-                    .entry(repo_path.join(&symbol.file_path))
+                    .entry(owner.join(&symbol.file_path))
                     .or_default()
                     .push(ExportedSymbol {
                         name: symbol.name.clone(),
-                        symbol,
+                        symbol: symbol.clone(),
                         is_default: false,
                         is_public: true,
                     });
             }
         }
+        drop(symbols);
         for (file, entries) in exports {
             resolver.index_file(&file, &[], entries);
         }
@@ -6441,31 +6387,37 @@ impl CodeIntelEngine {
         use crate::security_rules::is_test_file;
 
         let repo_path = self.get_repo_path(repo_name)?;
-        let canonical_key = self.repo_key(self.owning_root(&repo_path).context("Unknown project")?);
+        let owner = self.owning_root(&repo_path).context("Unknown project")?;
+        let prefix = repo_path.strip_prefix(owner)?;
+        let canonical_key = self.repo_key(owner);
         let repo_name = canonical_key.as_str();
         let exclude_tests = exclude_tests.unwrap_or(false); // Default false for symbol search
         let symbols = self
             .symbols
             .get(repo_name)
-            .map(|s| s.clone())
-            .unwrap_or_default();
+            .ok_or_else(|| self.repo_not_found_error(repo_name))?;
 
         let mut usages: Vec<(String, usize, String)> = Vec::new();
         let mut definitions: Vec<(String, usize, String)> = Vec::new();
 
         // Find definitions
-        for symbol in &symbols {
+        for symbol in symbols.iter() {
+            let Ok(relative) = Path::new(&symbol.file_path).strip_prefix(prefix) else {
+                continue;
+            };
             if symbol.name == symbol_name {
                 if exclude_tests && is_test_file(&symbol.file_path) {
                     continue;
                 }
                 definitions.push((
-                    symbol.file_path.clone(),
+                    relative.to_string_lossy().into_owned(),
                     symbol.start_line,
                     format!("{:?} definition", symbol.kind),
                 ));
             }
         }
+
+        drop(symbols);
 
         // Search for usages in files
         self.for_each_indexed_file(&repo_path, |path, content| {
@@ -6528,14 +6480,18 @@ impl CodeIntelEngine {
 
         let content = std::fs::read_to_string(&file_path).context("Failed to read file")?;
 
+        let owner = self.owning_root(&repo_path).context("Unknown project")?;
+        let relative = file_path.strip_prefix(owner)?;
         let symbols = self
             .symbols
-            .get(repo_name)
-            .map(|s| s.clone())
-            .unwrap_or_default();
+            .get(&self.repo_key(owner))
+            .ok_or_else(|| self.repo_not_found_error(repo_name))?;
 
         // Find symbols defined in this file
-        let file_symbols: Vec<_> = symbols.iter().filter(|s| s.file_path == path).collect();
+        let file_symbols: Vec<_> = symbols
+            .iter()
+            .filter(|s| Path::new(&s.file_path) == relative)
+            .collect();
 
         let mut output = String::new();
         output.push_str(&format!("# Export Map: {}\n\n", path));
@@ -6558,7 +6514,7 @@ impl CodeIntelEngine {
                     symbol.name,
                     symbol.kind,
                     symbol.start_line,
-                    if sig.len() > 50 { &sig[..50] } else { sig }
+                    &sig[..sig.floor_char_boundary(50)]
                 ));
             }
 
@@ -6782,12 +6738,8 @@ impl CodeIntelEngine {
 
     /// Infer types for a Python/JavaScript function
     pub async fn infer_types(&self, repo: &str, path: &str, function: &str) -> Result<String> {
-        let repo_meta = self
-            .repos
-            .get(repo)
-            .ok_or_else(|| anyhow!("Repository '{}' not found", repo))?;
-
-        let full_path = validate_path(&repo_meta.path, path)?;
+        let repo_path = self.get_repo_path(repo)?;
+        let full_path = validate_path(&repo_path, path)?;
         let content = std::fs::read_to_string(&full_path).context("Failed to read file")?;
         let language = detect_language_from_path(path);
 
@@ -6840,17 +6792,13 @@ impl CodeIntelEngine {
             return Ok(format!("# Type Error Analysis: `{}`\n\nSkipped: test file (use exclude_tests=false to include)", path));
         }
 
-        let repo_meta = self
-            .repos
-            .get(repo)
-            .ok_or_else(|| anyhow!("Repository '{}' not found", repo))?;
-
-        let full_path = validate_path(&repo_meta.path, path)?;
+        let repo_path = self.get_repo_path(repo)?;
+        let full_path = validate_path(&repo_path, path)?;
 
         if full_path.is_dir() {
             let mut files = Vec::new();
-            self.for_each_indexed_file(&repo_meta.path, |relative, content| {
-                let path = repo_meta.path.join(relative);
+            self.for_each_indexed_file(&repo_path, |relative, content| {
+                let path = repo_path.join(relative);
                 let display = relative.to_string_lossy().replace('\\', "/");
                 if !path.starts_with(&full_path) || (exclude_tests && is_test_file(&display)) {
                     return;
@@ -6979,12 +6927,8 @@ impl CodeIntelEngine {
         path: &str,
         source_line: usize,
     ) -> Result<String> {
-        let repo_meta = self
-            .repos
-            .get(repo)
-            .ok_or_else(|| anyhow!("Repository '{}' not found", repo))?;
-
-        let full_path = validate_path(&repo_meta.path, path)?;
+        let repo_path = self.get_repo_path(repo)?;
+        let full_path = validate_path(&repo_path, path)?;
         let content = std::fs::read_to_string(&full_path).context("Failed to read file")?;
         let language = detect_language_from_path(path);
 
@@ -7167,7 +7111,7 @@ impl CodeIntelEngine {
                 .map(|e| e.key().clone())
                 .ok_or_else(|| anyhow!("No repositories indexed with call graphs"))?
         } else {
-            repo.to_string()
+            self.project_key(repo)?
         };
 
         self.call_graphs
@@ -7262,13 +7206,17 @@ impl CodeIntelEngine {
         max_nodes: usize,
     ) -> Result<crate::tool_handlers::graph::SymbolGraphData> {
         // Find the symbol definition
+        let repo_path = self.get_repo_path(repo)?;
+        let owner = self.owning_root(&repo_path).context("Unknown project")?;
+        let prefix = repo_path.strip_prefix(owner)?;
         let symbols = self
             .symbols
-            .get(repo)
+            .get(&self.repo_key(owner))
             .ok_or_else(|| anyhow!("Repository not indexed: {}", repo))?;
 
         let target_symbol = symbols
             .iter()
+            .filter(|s| Path::new(&s.file_path).starts_with(prefix))
             .find(|s| s.name == symbol_name || s.name.ends_with(&format!("::{}", symbol_name)))
             .ok_or_else(|| anyhow!("Symbol not found: {}", symbol_name))?;
 
@@ -7280,7 +7228,6 @@ impl CodeIntelEngine {
         };
 
         // Read references from the same published source inventory as text search.
-        let repo_path = self.get_repo_path(repo)?;
         let mut references = Vec::new();
 
         // Reserve one node for the definition itself
@@ -7325,6 +7272,8 @@ impl CodeIntelEngine {
         repo: &str,
         function: &str,
     ) -> Result<crate::tool_handlers::graph::CfgData> {
+        let project = self.project_key(repo)?;
+        let repo = project.as_str();
         let repo_meta = self
             .repos
             .get(repo)
@@ -7931,6 +7880,8 @@ impl CodeIntelEngine {
     /// Build CCG input from repository data.
     #[cfg(feature = "graph")]
     async fn build_ccg_input(&self, repo: &str) -> Result<crate::ccg::CcgInput> {
+        let project = self.project_key(repo)?;
+        let repo = project.as_str();
         use crate::ccg::{
             CallEdgeInfo, CcgInput, FileInfo, ImportEdgeInfo, SecurityFindingInfo, SymbolInfo,
         };
@@ -8408,7 +8359,7 @@ fn watch_path_in_root(path: &Path, root: &Path) -> Option<PathBuf> {
             .components()
             .any(|c| c == std::path::Component::ParentDir)
     {
-        return Some(path.to_owned());
+        return Some(path.components().collect());
     }
     // Keep the final component lexical: a changed symlink is an ineligible entry,
     // and deleted files have no inode left to canonicalize.
@@ -8416,15 +8367,39 @@ fn watch_path_in_root(path: &Path, root: &Path) -> Option<PathBuf> {
     while !ancestor.exists() {
         ancestor = ancestor.parent()?;
     }
+    let missing = path.strip_prefix(ancestor).ok()?;
+    // A missing component followed by ".." cannot be resolved from disk.
+    if missing
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        return None;
+    }
     let canonical = crate::persist::canonicalize_repository(ancestor)
         .ok()?
-        .join(path.strip_prefix(ancestor).ok()?);
+        .join(missing.components().collect::<PathBuf>());
     if canonical.starts_with(root) {
         return Some(canonical);
     }
     crate::persist::canonicalize_repository(path)
         .ok()
         .filter(|p| p == root)
+}
+
+/// Git commands interpret path arguments relative to their work tree. A selected
+/// project or directory can begin below it.
+fn git_file_argument(git: &GitRepo, scope: &Path, path: &str) -> Result<String> {
+    let absolute = validate_path(scope, path)?;
+    let relative = absolute.strip_prefix(git.worktree())?;
+    let argument = relative.to_str().context("Git file path is not UTF-8")?;
+    #[cfg(windows)]
+    {
+        Ok(argument.replace('\\', "/"))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(argument.to_owned())
+    }
 }
 
 /// Validate that a requested path is within the repository root to prevent path traversal attacks
@@ -8610,6 +8585,52 @@ fn get_language_from_path(path: &str) -> String {
 #[cfg(test)]
 mod project_content_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn security_subdirectory_reads_its_owners_coverage() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let project = fixture.path().join("project");
+        let scope = project.join("nested");
+        let other = fixture.path().join("nested");
+        std::fs::create_dir_all(&scope)?;
+        std::fs::create_dir(&other)?;
+        std::fs::write(scope.join("source.py"), "print(1)")?;
+        std::fs::write(scope.join("unread.py"), [0xff, 0xfe])?;
+        std::fs::write(project.join("outside.py"), [0xff, 0xfe])?;
+        std::fs::write(other.join("other.py"), [0xff, 0xfe])?;
+        let engine =
+            CodeIntelEngine::new(fixture.path().join("cache"), vec![project, other]).await?;
+        engine.complete_initialization().await?;
+        let mut files = Vec::new();
+        let (count, coverage) = engine.visit_security_sources(
+            scope.to_str().unwrap(),
+            None,
+            false,
+            |_| true,
+            |file, _| files.push(file.to_owned()),
+        )?;
+        assert_eq!(count, 1);
+        assert_eq!(files, ["source.py"]);
+        assert_eq!(
+            coverage,
+            "Coverage incomplete: could not index source `unread.py`.\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn watch_normalizes_dotted_paths_and_preserves_deleted_file_names() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let root = crate::persist::canonicalize_repository(workspace.path())?;
+        let file = root.join("nested").join("gone.rs");
+        let event = root.join("nested").join(".").join("gone.rs");
+        assert_eq!(
+            watch_path_in_root(&event, &root).unwrap().as_os_str(),
+            file.as_os_str()
+        );
+        assert!(watch_path_in_root(&root.join("absent/../../outside"), &root).is_none());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn failed_startup_reports_the_cause_and_retries() -> Result<()> {
@@ -8811,7 +8832,7 @@ mod refresh_tests {
     #[tokio::test]
     async fn refresh_requested_during_an_active_scan_validates_again() -> Result<()> {
         let workspace = tempfile::tempdir()?;
-        let root = workspace.path().canonicalize()?;
+        let root = crate::persist::canonicalize_repository(workspace.path())?;
         let source = root.join("lib.rs");
         std::fs::write(&source, "pub fn old_name() {}")?;
         let cache = tempfile::tempdir()?;
@@ -8838,7 +8859,7 @@ mod refresh_tests {
     #[tokio::test]
     async fn overlapping_manual_refreshes_share_one_completed_scan() -> Result<()> {
         let workspace = tempfile::tempdir()?;
-        let root = workspace.path().canonicalize()?;
+        let root = crate::persist::canonicalize_repository(workspace.path())?;
         let cache = tempfile::tempdir()?;
         let engine = CodeIntelEngine::new(cache.path().into(), vec![root.clone()]).await?;
         engine.complete_initialization().await?;

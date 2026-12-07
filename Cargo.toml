@@ -14,12 +14,12 @@ include = [
     "/src/**", "/rules/**", "/ontology/**", "/configs/**", "/config/**", "/schema/**",
     "/examples/**", "/benches/**", "/tests/**", "/test-fixtures/**", "/frontend/dist/**",
     "/build.rs", "/Cargo.lock", "/README.md", "/LICENSE-*",
-    "!**/.DS_Store", "!**/*.bak", "!**/*.orig",
+    "!**/.DS_Store", "!**/*.bak", "!**/*.orig", "!**/*.swp", "!**/*.swo", "!**/*~", "!**/._*",
 ]
 
 [features]
 default = ["native"]
-native = ["dep:semver", "dep:ring", "dep:notify", "dep:tokio", "dep:async-trait", "dep:reqwest", "dep:octocrab", "dep:lsp-types", "dep:lsp-server", "dep:tempfile", "dep:axum", "dep:tower", "dep:tower-http"]
+native = ["dep:cvss", "dep:process-wrap", "dep:semver", "dep:ring", "dep:notify", "dep:tokio", "dep:async-trait", "dep:reqwest", "dep:octocrab", "dep:lsp-types", "dep:lsp-server", "dep:tempfile", "dep:axum", "dep:tower", "dep:tower-http"]
 graph = ["dep:oxigraph", "dep:oxiri", "dep:spargebra", "dep:flate2"]  # RDF knowledge graph with SPARQL support
 frontend = ["native", "dep:rust-embed", "dep:mime_guess"]  # Embeds visualization frontend in binary
 neural = ["usearch", "ndarray"]
@@ -27,6 +27,7 @@ neural-onnx = ["neural", "ort", "tokenizers"]
 wasm = ["wasm-bindgen", "web-sys", "js-sys", "console_error_panic_hook", "getrandom/js"]
 
 [dependencies]
+cvss = { version = "3", default-features = false, features = ["std", "v3", "v4"], optional = true }
 oxiri = { version = "0.2.11", optional = true }
 spargebra = { version = "0.4.6", optional = true }
 
@@ -137,6 +138,7 @@ url = "2.5"  # URL parsing and validation
 # panic during Octocrab client construction.
 octocrab = { version = "0.50", optional = true, default-features = false, features = ["default-client", "follow-redirect", "jwt-aws-lc-rs", "retry", "rustls", "rustls-ring", "rustls-webpki-tokio", "timeout", "tracing"] }
 tempfile = { version = "3.8", optional = true }
+process-wrap = { version = "10.0.2", default-features = false, features = ["tokio1", "process-group", "job-object", "kill-on-drop"], optional = true }
 base64 = "0.21"
 
 # LSP integration (native only)

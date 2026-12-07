@@ -12,14 +12,19 @@
 
 use anyhow::{anyhow, ensure, Context, Result};
 use octocrab::Octocrab;
+use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tracing::{info, warn};
 
 use crate::validation;
+
+const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Represents a remote GitHub repository
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,29 +72,46 @@ impl RemoteRepo {
             .unwrap_or(parts[1])
             .to_string();
 
-        // Validate owner and repo names to prevent command injection
-        validation::validate_github_component(&owner)
-            .map_err(|e| anyhow!("Invalid GitHub owner '{}': {}", owner, e))?;
-        validation::validate_github_component(&repo)
-            .map_err(|e| anyhow!("Invalid GitHub repo '{}': {}", repo, e))?;
-
         // Check for branch specification (tree/branch or refs/heads/branch)
         let branch = if parts.len() >= 4 && parts[2] == "tree" {
-            let branch_name = parts[3..].join("/");
-            // Validate branch name to prevent command injection in git operations
-            validation::validate_git_ref(&branch_name)
-                .map_err(|e| anyhow!("Invalid branch name '{}': {}", branch_name, e))?;
-            Some(branch_name)
+            Some(parts[3..].join("/"))
         } else {
             None
         };
 
-        Ok(Self {
-            owner: owner.clone(),
-            repo: repo.clone(),
+        let remote = Self {
+            url: format!("https://github.com/{owner}/{repo}"),
+            owner,
+            repo,
             branch,
-            url: format!("https://github.com/{}/{}", owner, repo),
-        })
+        };
+        remote.validate()?;
+        Ok(remote)
+    }
+
+    fn validate(&self) -> Result<()> {
+        for (label, value) in [("owner", &self.owner), ("repository", &self.repo)] {
+            validation::validate_github_component(value)
+                .map_err(|error| anyhow!("Invalid GitHub {label}: {error}"))?;
+        }
+        ensure!(
+            self.url == format!("https://github.com/{}/{}", self.owner, self.repo),
+            "Remote URL does not match the GitHub owner and repository"
+        );
+        if let Some(branch) = &self.branch {
+            validation::validate_git_ref(branch)
+                .map_err(|error| anyhow!("Invalid branch: {error}"))?;
+            ensure!(
+                !branch.contains([':', '*', '?', '[', '~', '^', ' ', '\\'])
+                    && !branch.contains("@{")
+                    && !branch.ends_with('.')
+                    && branch.split('/').all(|part| !part.is_empty()
+                        && !part.starts_with('.')
+                        && !part.ends_with(".lock")),
+                "Invalid branch name"
+            );
+        }
+        Ok(())
     }
 
     /// Get the repository identifier (owner/repo)
@@ -141,6 +163,7 @@ impl RemoteRepoManager {
     /// Returns a list of file paths
     /// Note: This only lists the immediate contents of the specified path
     pub async fn list_files(&self, remote: &RemoteRepo, path: Option<&str>) -> Result<Vec<String>> {
+        remote.validate()?;
         let path = path.unwrap_or("");
 
         info!(
@@ -173,6 +196,7 @@ impl RemoteRepoManager {
 
     /// Fetch a specific file from a remote repository
     pub async fn get_file(&self, remote: &RemoteRepo, path: &str) -> Result<String> {
+        remote.validate()?;
         info!(
             "Fetching file {} from {}/{}",
             path, remote.owner, remote.repo
@@ -211,6 +235,7 @@ impl RemoteRepoManager {
         query: &str,
         max_results: usize,
     ) -> Result<Vec<SearchResult>> {
+        remote.validate()?;
         info!(
             "Searching code in {}/{} for: {}",
             remote.owner, remote.repo, query
@@ -266,6 +291,7 @@ impl RemoteRepoManager {
     }
 
     async fn checkout(&mut self, remote: &RemoteRepo, patterns: &[&str]) -> Result<PathBuf> {
+        remote.validate()?;
         let identity = serde_json::to_vec(&(
             remote.identifier().to_ascii_lowercase(),
             &remote.branch,
@@ -274,23 +300,16 @@ impl RemoteRepoManager {
         let id = format!("{:x}", Sha256::digest(identity));
         let group = self.checkout_dir.join(&id);
         std::fs::create_dir_all(&group)?;
-        let checkout = group.join(remote.repo.to_ascii_lowercase());
-        let lock_path = group.join("checkout.lock");
-        let _lock = tokio::task::spawn_blocking(move || {
-            let lock = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(lock_path)?;
-            lock.lock()?;
-            std::io::Result::Ok(lock)
-        })
-        .await??;
+        let checkout = group.join(checkout_name(&remote.repo));
+        let _lock = checkout_lock(&group.join("checkout.lock"), GIT_TIMEOUT).await?;
 
         if checkout.exists() {
             let reference = remote.branch.as_deref().unwrap_or("HEAD");
-            git(&checkout, &["fetch", "--depth=1", "origin", reference]).await?;
+            git(
+                &checkout,
+                &["fetch", "--depth=1", "--", "origin", reference],
+            )
+            .await?;
             let head = git(&checkout, &["rev-parse", "HEAD"]).await?;
             let fetched = git(&checkout, &["rev-parse", "FETCH_HEAD"]).await?;
             if head != fetched {
@@ -354,23 +373,134 @@ impl RemoteRepoManager {
     }
 }
 
+// Preserve existing project paths where the repository name is portable.
+// Each identity has its own hash directory, including fallback names.
+fn checkout_name(repo: &str) -> String {
+    let name = repo.to_ascii_lowercase();
+    let stem = name.split('.').next().unwrap_or_default();
+    let device = matches!(stem, "con" | "prn" | "aux" | "nul")
+        || stem
+            .strip_prefix("com")
+            .or_else(|| stem.strip_prefix("lpt"))
+            .is_some_and(|suffix| matches!(suffix.as_bytes(), [b'1'..=b'9']));
+    if device || name.ends_with('.') || matches!(name.as_str(), "checkout.lock" | ".git") {
+        "repository".to_owned()
+    } else {
+        name
+    }
+}
+
+async fn checkout_lock(path: &Path, limit: Duration) -> Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    tokio::time::timeout(limit, async {
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(std::fs::TryLockError::Error(error)) => return Err(error),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    tokio::time::sleep(Duration::from_millis(100)).await
+                }
+            }
+        }
+    })
+    .await
+    .context("Timed out waiting for the remote checkout lock")?
+    .context("Locking the remote checkout")
+}
+
 /// Run git without using MCP stdout or waiting for interactive credentials.
 async fn git(directory: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = tokio::process::Command::new("git")
-        .args(args)
-        .current_dir(directory)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await?;
-    ensure!(
-        output.status.success(),
-        "git {} failed: {}",
-        args.first().unwrap_or(&""),
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    Ok(output.stdout)
+    git_until(directory, args, tokio::time::sleep(GIT_TIMEOUT)).await
+}
+
+async fn git_until(
+    directory: &Path,
+    args: &[&str],
+    deadline: impl std::future::Future<Output = ()>,
+) -> Result<Vec<u8>> {
+    let mut command = CommandWrap::with_new("git", |cmd| {
+        cmd.args(args)
+            .current_dir(directory)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+    });
+    command.wrap(KillOnDrop);
+    #[cfg(unix)]
+    command.wrap(process_wrap::tokio::ProcessGroup::leader());
+    #[cfg(windows)]
+    command.wrap(process_wrap::tokio::JobObject);
+
+    let mut process = GitProcess {
+        child: command.spawn()?,
+        finished: false,
+    };
+    let stdout = process
+        .child
+        .stdout()
+        .take()
+        .context("Missing git stdout")?;
+    let stderr = process
+        .child
+        .stderr()
+        .take()
+        .context("Missing git stderr")?;
+    let operation = args.first().unwrap_or(&"");
+    let collect = async {
+        let (out, err) = tokio::try_join!(read_git_output(stdout), read_git_output(stderr))?;
+        let status = process.child.wait().await?;
+        process.finished = true;
+        ensure!(
+            status.success(),
+            "git {operation} failed: {}",
+            String::from_utf8_lossy(&err).trim()
+        );
+        Ok(out)
+    };
+    tokio::select! {
+        output = collect => output,
+        () = deadline => {
+            process
+                .child
+                .start_kill()
+                .context("Stopping timed-out git transport")?;
+            process
+                .child
+                .wait()
+                .await
+                .context("Reaping timed-out git transport")?;
+            process.finished = true;
+            anyhow::bail!("git {operation} timed out")
+        }
+    }
+}
+
+// The checkout owns every transport helper, including when the caller disconnects.
+struct GitProcess {
+    child: Box<dyn ChildWrapper>,
+    finished: bool,
+}
+
+impl Drop for GitProcess {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.child.start_kill();
+        }
+    }
+}
+
+async fn read_git_output(mut pipe: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+    // Only rev-parse, an empty/dirty status check and error diagnostics are consumed.
+    let mut prefix = Vec::new();
+    (&mut pipe).take(64 * 1024).read_to_end(&mut prefix).await?;
+    tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await?;
+    Ok(prefix)
 }
 
 /// Search result from GitHub code search
@@ -415,6 +545,113 @@ fn dir_size(path: &Path) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn checkout_validates_public_fields_before_creating_any_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut manager = RemoteRepoManager {
+            checkout_dir: dir.path().to_owned(),
+            octocrab: Arc::new(Octocrab::builder().build()?),
+            cloned_repos: HashMap::new(),
+        };
+        let valid = RemoteRepo::from_url("github.com/example/project")?;
+        for remote in [
+            RemoteRepo {
+                repo: "..".into(),
+                ..valid.clone()
+            },
+            RemoteRepo {
+                owner: "wrong/path".into(),
+                ..valid.clone()
+            },
+            RemoteRepo {
+                url: "https://example.invalid/project".into(),
+                ..valid.clone()
+            },
+            RemoteRepo {
+                branch: Some("-invalid".into()),
+                ..valid.clone()
+            },
+            RemoteRepo {
+                branch: Some("src:dst".into()),
+                ..valid
+            },
+        ] {
+            assert!(manager.clone_repo(&remote).await.is_err());
+            assert_eq!(dir.path().read_dir()?.count(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn checkout_names_are_portable_and_do_not_collide_with_the_lease() {
+        for name in [
+            "CON",
+            "nul.txt",
+            "COM1",
+            "Lpt9.log",
+            "end.",
+            "Checkout.lock",
+            ".git",
+        ] {
+            assert_eq!(checkout_name(name), "repository");
+        }
+        assert_eq!(checkout_name("GitHub.Tools"), "github.tools");
+    }
+
+    #[tokio::test]
+    async fn checkout_lock_wait_is_bounded_and_recoverable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let lock_path = dir.path().join("checkout.lock");
+        let lease = checkout_lock(&lock_path, Duration::from_secs(1)).await?;
+        assert!(checkout_lock(&lock_path, Duration::from_millis(20))
+            .await
+            .is_err());
+        drop(lease);
+        checkout_lock(&lock_path, Duration::from_secs(1)).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn git_deadline_cancels_the_operation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let url = format!("http://{}/fixture", listener.local_addr()?);
+        let began = tokio::sync::Notify::new();
+        let stalled = async {
+            let (mut connection, _) = listener.accept().await?;
+            let mut buf = [0; 1024];
+            anyhow::ensure!(connection.read(&mut buf).await? > 0);
+            began.notify_one();
+            loop {
+                match connection.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                        ) =>
+                    {
+                        break
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            anyhow::Ok(())
+        };
+        let args = ["-c", "http.proxy=", "ls-remote", &url];
+        let (result, server) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(git_until(dir.path(), &args, began.notified()), stalled)
+        })
+        .await
+        .context("git transport failed to connect or close after timeout")?;
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error:#}");
+        server?;
+        Ok(())
+    }
 
     #[test]
     fn test_parse_github_url_simple() {

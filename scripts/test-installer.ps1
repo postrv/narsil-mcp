@@ -5,9 +5,6 @@ param([string]$Binary)
 $ErrorActionPreference = 'Stop'
 $root = Join-Path ([IO.Path]::GetTempPath()) ("narsil-installer-" + [guid]::NewGuid())
 $source = Join-Path $root 'source'
-$InstallDir = Join-Path $root 'installation'
-$BinaryName = 'narsil-mcp.exe'
-$Repo = 'postrv/narsil-mcp'
 $script:case = 'valid'
 $originalTemp = $env:TEMP
 
@@ -16,12 +13,18 @@ $installer = Join-Path $PSScriptRoot '../install.ps1'
 $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($installer, [ref]$null, [ref]$parseErrors)
 if ($parseErrors) { throw $parseErrors[0] }
-foreach ($functionName in @('Install-Binary', 'Install-FromSource', 'Install-VerifiedExecutable')) {
-    $function = $ast.Find({
-        param($node)
-        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $functionName
-    }, $true)
-    if ($function) { . ([scriptblock]::Create($function.Extent.Text)) }
+# Evaluate the shipping parameter binding and initialization under a different
+# PowerShell location, leaving the process working directory untouched.
+$definitions = $ast.Extent.Text.Substring(0, $ast.EndBlock.Statements[-1].Extent.StartOffset)
+[void][IO.Directory]::CreateDirectory($root)
+$originalCargoInstallRoot = $env:CARGO_INSTALL_ROOT
+Push-Location -LiteralPath $root
+try {
+    $env:CARGO_INSTALL_ROOT = $root
+    . ([scriptblock]::Create($definitions)) -InstallDir './installation'
+} finally {
+    $env:CARGO_INSTALL_ROOT = $originalCargoInstallRoot
+    Pop-Location
 }
 
 function Write-Info([string]$Message) { Write-Verbose $Message }
@@ -40,6 +43,9 @@ function Invoke-WebRequest {
 }
 
 try {
+    if ($InstallDir -ne (Join-Path $root 'installation')) {
+        throw "Relative -InstallDir resolved to '$InstallDir' instead of the installation directory under '$root'"
+    }
     [void][IO.Directory]::CreateDirectory($source)
     $env:TEMP = $root
     [void][IO.Directory]::CreateDirectory($InstallDir)

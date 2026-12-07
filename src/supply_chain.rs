@@ -436,12 +436,7 @@ impl SupplyChainAnalyzer {
         dep.license = value["license"].as_str().map(String::from);
         dep.dev_dependency = value["dev"].as_bool().unwrap_or(false);
         dep.optional = value["optional"].as_bool().unwrap_or(false);
-        dep.source = Some(
-            value["resolved"]
-                .as_str()
-                .unwrap_or("https://registry.npmjs.org")
-                .to_owned(),
-        );
+        dep.source = value["resolved"].as_str().map(String::from);
         dep
     }
 
@@ -925,6 +920,10 @@ impl SupplyChainAnalyzer {
         let parsed: toml::Value =
             toml::from_str(&content).map_err(|e| format!("Failed to parse Cargo.toml: {}", e))?;
 
+        self.parse_cargo_manifest(&parsed)
+    }
+
+    fn parse_cargo_manifest(&self, parsed: &toml::Value) -> Result<Vec<Dependency>, String> {
         let mut deps = Vec::new();
 
         // Parse [dependencies]
@@ -1026,8 +1025,12 @@ impl SupplyChainAnalyzer {
         let content = std::fs::read_to_string(path)
             .map_err(|e| format!("Failed to read Cargo.lock: {}", e))?;
 
+        self.parse_cargo_lock_content(&content)
+    }
+
+    fn parse_cargo_lock_content(&self, content: &str) -> Result<Vec<Dependency>, String> {
         let parsed: toml::Value =
-            toml::from_str(&content).map_err(|e| format!("Failed to parse Cargo.lock: {}", e))?;
+            toml::from_str(content).map_err(|e| format!("Failed to parse Cargo.lock: {}", e))?;
 
         let mut deps = Vec::new();
 
@@ -1065,7 +1068,11 @@ impl SupplyChainAnalyzer {
         let content = std::fs::read_to_string(path)
             .map_err(|e| format!("Failed to read package.json: {}", e))?;
 
-        let parsed: serde_json::Value = serde_json::from_str(&content)
+        self.parse_package_json_content(&content)
+    }
+
+    fn parse_package_json_content(&self, content: &str) -> Result<Vec<Dependency>, String> {
+        let parsed: serde_json::Value = serde_json::from_str(content)
             .map_err(|e| format!("Failed to parse package.json: {}", e))?;
 
         let mut deps = Vec::new();

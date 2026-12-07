@@ -93,8 +93,14 @@ impl GitRepo {
         let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
 
         Ok(Self {
-            root: std::path::PathBuf::from(root),
+            root: crate::persist::canonicalize_repository(Path::new(&root))?,
         })
+    }
+
+    /// Canonical directory used as the working directory for Git commands.
+    #[must_use]
+    pub(crate) fn worktree(&self) -> &Path {
+        &self.root
     }
 
     /// Get blame information for a file

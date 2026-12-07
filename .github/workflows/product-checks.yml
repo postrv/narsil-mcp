@@ -32,26 +32,34 @@ jobs:
         working-directory: frontend
         run: |
           npm ci
-          npm audit
+          npm audit --omit=dev
           npm run lint
           npm test
           npm run build
+      - name: Report advisories in frontend development tools
+        working-directory: frontend
+        continue-on-error: true
+        run: npm audit
       - name: Install the crate with its embedded assets
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
           git diff --exit-code HEAD
           test -z "$(git ls-files --others --exclude-standard)"
-          touch src/package-check.rs.bak tests/package-check.rs.orig tests/.DS_Store
+          fixtures=$(mktemp -d tests/package-check.XXXXXXXX)
+          trap 'rm -rf -- "$fixtures"' EXIT
+          touch "$fixtures"/{.DS_Store,backup.bak,backup.orig,.swap.swp,.swap.swo,backup~,._sidecar}
+          package=$(cargo metadata --locked --no-deps --format-version=1 | jq -er '.packages[] | select(.name == "narsil-mcp") | "\(.name)-\(.version)"')
+          archive="$CARGO_TARGET_DIR/package/$package.crate"
           # Cargo treats the generated and gitignored web bundle as dirty.
           cargo package --locked --no-verify --allow-dirty
-          tar -tzf target/package/narsil-mcp-*.crate > "$RUNNER_TEMP/crate-files"
-          if grep -E '/(\.DS_Store|package-check\.rs\.(bak|orig))$' "$RUNNER_TEMP/crate-files"; then
+          tar -tzf "$archive" > "$RUNNER_TEMP/crate-files"
+          if grep -Fq "/$fixtures/" "$RUNNER_TEMP/crate-files"; then
             echo 'The crate includes local editor files.' >&2
             exit 1
           fi
-          tar -xzf target/package/narsil-mcp-*.crate -C "$RUNNER_TEMP"
-          cargo install --locked --path "$RUNNER_TEMP"/narsil-mcp-*/ --features frontend --root "$RUNNER_TEMP/installed"
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          cargo install --locked --path "$RUNNER_TEMP/$package" --features frontend --root "$RUNNER_TEMP/installed"
           python3 scripts/test-embedded-ui.py "$RUNNER_TEMP/installed/bin/narsil-mcp"
       - name: Exercise the Bash installer with the candidate executable
         run: NARSIL_INSTALLER_TEST_BINARY="$RUNNER_TEMP/installed/bin/narsil-mcp" bash scripts/test-installer.sh

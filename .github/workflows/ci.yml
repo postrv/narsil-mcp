@@ -76,6 +76,9 @@ jobs:
       - name: Clippy (default features)
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      - name: Clippy (standalone graph library)
+        run: cargo clippy --locked --no-default-features --features graph --lib -- -D warnings
+
       - name: Clippy (CI features)
         run: cargo clippy --locked --all-targets --features "$CI_FEATURES" -- -D warnings
 

@@ -1,7 +1,7 @@
 //! A scope selects a repository before ranking or caching search results.
 
 use anyhow::Result;
-use narsil_mcp::index::CodeIntelEngine;
+use narsil_mcp::index::{CodeIntelEngine, EngineOptions};
 use std::fs;
 use tempfile::tempdir;
 
@@ -172,5 +172,130 @@ async fn file_resource_uri_preserves_encoded_source_names() -> Result<()> {
     engine.complete_initialization().await?;
     let uri = url::Url::from_file_path(&source).unwrap();
     assert_eq!(engine.read_resource(uri.as_str()).await?, "fn amber() {}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn git_history_for_a_subdirectory_uses_the_selected_file() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("checkout");
+    let scope = root.join("nested");
+    fs::create_dir_all(&scope)?;
+    let git = |args: &[&str]| -> Result<()> {
+        let output = std::process::Command::new("git")
+            .current_dir(&root)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgSign=false",
+                "-c",
+                "core.hooksPath=unused-test-hooks",
+            ])
+            .args(args)
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    };
+    git(&["init", "-q"])?;
+    fs::write(root.join("bird.rs"), "fn outside() {}")?;
+    git(&["add", "bird.rs"])?;
+    git(&["commit", "-qm", "Outside file"])?;
+    fs::write(scope.join("bird.rs"), "fn inside() {}")?;
+    git(&["add", "nested/bird.rs"])?;
+    git(&["commit", "-qm", "Inside file"])?;
+    let engine = CodeIntelEngine::with_options(
+        fixture.path().join("cache"),
+        vec![root.clone()],
+        EngineOptions {
+            git_enabled: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    engine.complete_initialization().await?;
+    let history = engine
+        .get_file_history(scope.to_str().unwrap(), "bird.rs", 10)
+        .await?;
+    assert!(
+        history.contains("Inside file") && !history.contains("Outside file"),
+        "{history}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn repository_path_aliases_reach_the_same_analysis_indexes() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("project");
+    fs::create_dir(&root)?;
+    fs::write(
+        root.join("birds.py"),
+        "def bluejay(wing):\n    return wing\n\ndef magpie(wing):\n    return bluejay(wing)\n",
+    )?;
+    fs::write(root.join("unused.rs"), "pub fn unused_bird() {}")?;
+    let engine = CodeIntelEngine::with_options(
+        fixture.path().join("cache"),
+        vec![root.clone()],
+        EngineOptions {
+            call_graph_enabled: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    engine.complete_initialization().await?;
+    #[cfg(unix)]
+    let alias = {
+        let alias = fixture.path().join("alias");
+        std::os::unix::fs::symlink(&root, &alias)?;
+        alias
+    };
+    #[cfg(not(unix))]
+    let alias = root;
+    let path = alias.to_str().unwrap();
+    assert_eq!(
+        engine.get_symbol_definition("project", "magpie", 0).await?,
+        engine.get_symbol_definition(path, "magpie", 0).await?
+    );
+    assert_eq!(
+        engine
+            .get_callers("project", "bluejay", false, 1, None)
+            .await?,
+        engine.get_callers(path, "bluejay", false, 1, None).await?
+    );
+    assert_eq!(
+        engine
+            .get_control_flow("project", "birds.py", "magpie")
+            .await?,
+        engine.get_control_flow(path, "birds.py", "magpie").await?
+    );
+    assert_eq!(
+        engine.get_export_map("project", "unused.rs").await?,
+        engine.get_export_map(path, "unused.rs").await?
+    );
+    let unused = engine.find_unused_exports(path, false, vec![]).await?;
+    assert!(unused.contains("unused_bird"), "{unused}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_single_similar_symbol_is_reported_as_a_match() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("project");
+    fs::create_dir(&root)?;
+    fs::write(root.join("birds.py"), "def bluejay(wing, feathers):\n    return feathers\n\ndef magpie(wing, feathers):\n    return wing\n")?;
+    let engine = CodeIntelEngine::new(fixture.path().join("cache"), vec![root]).await?;
+    engine.complete_initialization().await?;
+    let report = engine
+        .find_similar_to_symbol("project", "bluejay", 1)
+        .await?;
+    assert!(report.contains("Found 1 similar snippets"), "{report}");
+    assert!(!report.contains("No similar code found"), "{report}");
     Ok(())
 }

@@ -100,7 +100,7 @@ async function main() {
 
   try {
     const [buffer, checksum] = await Promise.all([download(downloadUrl), download(downloadUrl + ".sha256")]);
-    const expected = checksum.toString("utf8").trim().split(/\s+/)[0];
+    const expected = checksum.toString("utf8").trim().split(/\s+/)[0].toLowerCase();
     if (createHash("sha256").update(buffer).digest("hex") !== expected) {
       throw new Error("Release archive checksum mismatch");
     }
@@ -109,7 +109,12 @@ async function main() {
       const archive = path.join(staging, assetName);
       fs.writeFileSync(archive, buffer);
       // Windows ships bsdtar, which accepts ZIP as well as tar.gz archives.
-      const tar = process.platform === "win32" ? path.join(process.env.SystemRoot, "System32", "tar.exe") : "tar";
+      let tar = "tar";
+      if (process.platform === "win32") {
+        const windowsDir = process.env.SystemRoot || process.env.windir;
+        if (!windowsDir || !path.isAbsolute(windowsDir)) throw new Error("Cannot locate Windows System32 (SystemRoot or windir)");
+        tar = path.join(windowsDir, "System32", "tar.exe");
+      }
       execFileSync(tar, ["-xf", archive, "-C", staging, BINARY_NAME], { stdio: "pipe" });
       const candidate = path.join(staging, BINARY_NAME);
       if (!fs.lstatSync(candidate).isFile()) throw new Error("Missing native executable in release archive");

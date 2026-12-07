@@ -115,6 +115,10 @@ struct ServerArgs {
     #[arg(long, env = "NARSIL_HTTP")]
     http: bool,
 
+    /// Allow the Vite development UI on loopback port 5173 to access the HTTP API.
+    #[arg(long, requires = "http")]
+    http_dev_origin: bool,
+
     /// HTTP server port (default: 3000)
     #[arg(long, env = "NARSIL_HTTP_PORT", default_value = "3000")]
     http_port: u16,

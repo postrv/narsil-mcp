@@ -14,6 +14,16 @@ function getDefaultBaseUrl(): string {
   return '';
 }
 
+async function readToolResponse<T extends ToolCallResponse | GraphResponse>(
+  response: Response, operation: string,
+): Promise<T> {
+  if (response.ok) return response.json();
+
+  const body = await response.json().catch(() => null);
+  if (body?.success === false && typeof body.error === 'string' && body.error) return body;
+  throw new Error(`${operation} failed (HTTP ${response.status}${response.statusText ? ' ' + response.statusText : ''})`);
+}
+
 export class CodeIntelClient {
   private baseUrl: string;
 
@@ -56,11 +66,7 @@ export class CodeIntelClient {
       body: JSON.stringify(request),
     });
 
-    if (!response.ok && response.status !== 500) {
-      throw new Error(`Tool call failed: ${response.statusText}`);
-    }
-
-    return response.json();
+    return readToolResponse(response, 'Tool call');
   }
 
   /**
@@ -86,11 +92,7 @@ export class CodeIntelClient {
 
     const response = await fetch(`${this.baseUrl}/graph?${params.toString()}`);
 
-    if (!response.ok && response.status !== 500) {
-      throw new Error(`Graph fetch failed: ${response.statusText}`);
-    }
-
-    return response.json();
+    return readToolResponse(response, 'Graph fetch');
   }
 
   /**

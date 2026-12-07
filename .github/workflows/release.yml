@@ -201,7 +201,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: [build-binaries, publish]
     if: >-
-      always() &&
+      !cancelled() &&
       needs.build-binaries.result == 'success' &&
       (needs.publish.result == 'success' || needs.publish.result == 'skipped')
     timeout-minutes: 10
@@ -297,7 +297,7 @@ jobs:
           BASE_URL="https://github.com/postrv/narsil-mcp/releases/download/v${VERSION}"
           mkdir -p sha256
           for target in macos-x86_64 macos-aarch64 linux-x86_64 linux-aarch64; do
-            curl -fSL "${BASE_URL}/narsil-mcp-v${VERSION}-${target}.tar.gz.sha256" -o "sha256/${target}.sha256"
+            curl --retry 4 --retry-all-errors -fSL "${BASE_URL}/narsil-mcp-v${VERSION}-${target}.tar.gz.sha256" -o "sha256/${target}.sha256"
           done
 
       - name: Parse SHA256 hashes
@@ -435,7 +435,7 @@ jobs:
       - name: Download SHA256 sidecar file
         run: |
           VERSION=${{ steps.version.outputs.version }}
-          curl -fSL "https://github.com/postrv/narsil-mcp/releases/download/v${VERSION}/narsil-mcp-v${VERSION}-windows-x86_64.zip.sha256" -o windows.sha256
+          curl --retry 4 --retry-all-errors -fSL "https://github.com/postrv/narsil-mcp/releases/download/v${VERSION}/narsil-mcp-v${VERSION}-windows-x86_64.zip.sha256" -o windows.sha256
 
       - name: Parse SHA256 hash
         id: hash

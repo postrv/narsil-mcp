@@ -568,7 +568,10 @@ impl LspManager {
         }
     }
 
-    /// Shutdown all LSP servers
+    /// Shut down and reap every registered language server.
+    ///
+    /// # Errors
+    /// Reports termination failures after attempting every server.
     pub async fn shutdown_all(&self) -> Result<()> {
         let _lifecycle = self.lifecycle.write().await;
         let slots: Vec<_> = self
@@ -576,28 +579,15 @@ impl LspManager {
             .iter()
             .map(|entry| (entry.key().clone(), entry.value().clone()))
             .collect();
+        let mut failures = Vec::new();
+        let exit = r#"{"jsonrpc":"2.0","method":"exit"}"#;
+        let content = format!("Content-Length: {}\r\n\r\n{exit}", exit.len());
         for (language, slot) in slots {
             let Some(process) = slot.lock().await.take() else {
                 continue;
             };
             info!("Shutting down LSP server for {}", language);
-
-            // Send shutdown request
             let _ = self.send_request(&process, "shutdown", Value::Null).await;
-
-            // Send exit notification
-            let notification = LspMessage {
-                jsonrpc: "2.0".to_string(),
-                id: None,
-                method: Some("exit".to_string()),
-                params: None,
-                result: None,
-                error: None,
-            };
-
-            let json = serde_json::to_string(&notification)?;
-            let content = format!("Content-Length: {}\r\n\r\n{}", json.len(), json);
-
             let mut child = process.child.lock().await;
             let graceful = timeout(Duration::from_millis(self.config.timeout_ms), async {
                 let mut stdin = process.stdin.lock().await;
@@ -607,11 +597,21 @@ impl LspManager {
             })
             .await;
             if !matches!(graceful, Ok(Ok(_))) {
-                child.kill().await?;
+                // A server can exit before reading the notification.
+                if let Err(error) = child.kill().await {
+                    if !matches!(child.try_wait(), Ok(Some(_))) {
+                        failures.push(format!("{language}: {error}"));
+                    }
+                }
             }
         }
 
         self.servers.clear();
+        anyhow::ensure!(
+            failures.is_empty(),
+            "Failed to reap LSP servers: {}",
+            failures.join(", ")
+        );
         Ok(())
     }
 }
@@ -644,6 +644,51 @@ fn marked_string_to_markdown(marked: &MarkedString) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shutdown_reaps_a_stalled_child_and_clears_an_exited_child() -> Result<()> {
+        let manager = LspManager::new(
+            LspConfig {
+                timeout_ms: 100,
+                ..LspConfig::default()
+            },
+            Vec::new(),
+        );
+        let mut children = Vec::new();
+        for language in ["exited", "stalled"] {
+            // Git reads the input as one blob until EOF, without replying to LSP requests.
+            let mut child = tokio::process::Command::new("git")
+                .args(["hash-object", "--stdin"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()?;
+            let stdin = child.stdin.take().context("fixture stdin")?;
+            if language == "exited" {
+                child.kill().await?;
+            }
+            let process = Arc::new(LspProcess {
+                child: Mutex::new(child),
+                alive: Arc::new(AtomicBool::new(true)),
+                stdin: Arc::new(Mutex::new(stdin)),
+                pending_requests: Arc::default(),
+                next_id: Arc::new(AtomicI64::new(1)),
+                capabilities: Arc::default(),
+            });
+            manager
+                .servers
+                .insert(language.into(), Arc::new(Mutex::new(Some(process.clone()))));
+            children.push(process);
+        }
+        manager.shutdown_all().await?;
+        assert!(manager.servers.is_empty());
+        for process in children {
+            assert!(process.child.lock().await.try_wait()?.is_some());
+            assert!(process.pending_requests.is_empty());
+        }
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[tokio::test]

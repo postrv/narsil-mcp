@@ -37,7 +37,7 @@ def test_install(binary, npm_cli):
                 out.add(binary, executable, recursive=False)
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
         checksum = root / (archive.name + ".sha256")
-        checksum.write_text(f"{digest}  {archive.name}\n")
+        checksum.write_bytes(f"{digest.upper()}  {archive.name}".encode("ascii"))
         subprocess.run([*npm, "pack", "--ignore-scripts", "--pack-destination", str(root)],
                        check=True, cwd=package, stdout=subprocess.DEVNULL)
         packed = root / f"narsil-mcp-{version}.tgz"

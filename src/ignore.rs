@@ -394,6 +394,7 @@ mod tests {
         assert!(ignore.should_descend(OsStr::new("src"), None));
     }
 
+    #[cfg(unix)]
     #[test]
     fn skips_symlinks() {
         let dir = tempdir().unwrap();
@@ -401,12 +402,9 @@ mod tests {
         let link = dir.path().join("link");
         fs::create_dir(&target).unwrap();
         fs::write(target.join("foo.rs"), "fn main() {}").unwrap();
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&target, &link).unwrap();
-            let ignore = IgnoreService::for_repo(dir.path());
-            assert!(ignore.is_ignored(&link));
-        }
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let ignore = IgnoreService::for_repo(dir.path());
+        assert!(ignore.is_ignored(&link));
     }
 
     #[test]

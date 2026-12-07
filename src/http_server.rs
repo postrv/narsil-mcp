@@ -63,6 +63,7 @@ const VISUALIZATION_TOOLS: &[&str] = &[
 /// HTTP permissions belong to the session that requested the listener.
 #[derive(Clone, PartialEq, Eq)]
 pub struct HttpAccess {
+    dev_origin: bool,
     enabled: BTreeSet<&'static str>,
     token_tag: Option<[u8; 32]>,
 }
@@ -83,7 +84,18 @@ impl HttpAccess {
         if graph_allowed {
             enabled.insert("get_code_graph");
         }
-        Self { enabled, token_tag }
+        Self {
+            enabled,
+            token_tag,
+            dev_origin: false,
+        }
+    }
+
+    /// Allow requests from the Vite development server on loopback port 5173.
+    #[must_use]
+    pub fn with_dev_origin(mut self, enabled: bool) -> Self {
+        self.dev_origin = enabled;
+        self
     }
 
     /// A verifier can cross the private owner connection without sharing the bearer secret.
@@ -247,15 +259,16 @@ impl HttpServer {
             format!("localhost{port_suffix}"),
             format!("127.0.0.1{port_suffix}"),
         ];
-        let origins = [
-            format!("http://localhost{port_suffix}"),
-            format!("http://127.0.0.1{port_suffix}"),
-            "http://localhost:5173".into(),
-            "http://127.0.0.1:5173".into(),
-        ]
-        .iter()
-        .map(|origin| HeaderValue::from_str(origin))
-        .collect::<Result<Vec<_>, _>>()?;
+        let mut origins = vec![
+            HeaderValue::from_str(&format!("http://localhost{port_suffix}"))?,
+            HeaderValue::from_str(&format!("http://127.0.0.1{port_suffix}"))?,
+        ];
+        if state.access.dev_origin {
+            origins.extend([
+                HeaderValue::from_static("http://localhost:5173"),
+                HeaderValue::from_static("http://127.0.0.1:5173"),
+            ]);
+        }
         let cors = CorsLayer::new()
             .allow_origin(origins.clone())
             .allow_methods([Method::GET, Method::POST])
@@ -279,7 +292,7 @@ impl HttpServer {
         #[cfg(not(feature = "frontend"))]
         {
             info!("Frontend not embedded - API-only mode");
-            info!("Run frontend separately: cd frontend && npm run dev");
+            info!("For the Vite UI, launch with --http-dev-origin and run npm --prefix frontend run dev");
         }
 
         let app = app
@@ -638,6 +651,7 @@ mod tests {
     #[test]
     fn additional_enabled_tools_require_the_configured_bearer() {
         let access = HttpAccess {
+            dev_origin: false,
             enabled: BTreeSet::from(["reindex", "list_repos"]),
             token_tag: Some(HttpAccess::token_tag("fixture-secret")),
         };

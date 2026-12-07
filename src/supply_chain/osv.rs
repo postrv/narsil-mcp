@@ -5,7 +5,6 @@ use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::Path;
 use std::time::Duration;
 
 /// Result of a completed live OSV lookup. Unresolved entries are listed separately.
@@ -20,163 +19,12 @@ pub struct AdvisoryScan {
 }
 
 const API: &str = "https://api.osv.dev/v1";
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_LOOKUP_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PAGES_PER_BATCH: usize = 32;
 
-pub(crate) struct Inventory {
-    pub(crate) deps: Vec<Dependency>,
-    pub(crate) gaps: Vec<String>,
-}
-
-/// Discover manifests under the registered root with the same exclusions as indexing.
-pub(crate) fn project_inventory(
-    root: &Path,
-    limits: crate::ignore::IndexLimits,
-) -> Result<Inventory> {
-    use super::SupplyChainAnalyzer;
-
-    ensure!(
-        root.symlink_metadata()?.is_dir() && root.canonicalize()? == root,
-        "Project root changed"
-    );
-    let walker = ignore::WalkBuilder::new(root)
-        .require_git(false)
-        .follow_links(false)
-        .add_custom_ignore_filename(".narsilignore")
-        .filter_entry(|entry| {
-            entry.depth() == 0
-                || !entry.file_type().is_some_and(|kind| kind.is_dir())
-                || !entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(crate::ignore::is_denied_dir_name)
-        })
-        .sort_by_file_path(|a, b| a.cmp(b))
-        .build();
-    let mut manifests = BTreeSet::new();
-    let mut gaps = Vec::new();
-    for (i, item) in walker.enumerate() {
-        if i > limits.max_index_files {
-            gaps.push(format!(
-                "Dependency discovery stopped after {} entries",
-                limits.max_index_files
-            ));
-            break;
-        }
-        let entry = match item {
-            Ok(entry) => entry,
-            Err(error) => {
-                gaps.push(error.to_string());
-                continue;
-            }
-        };
-        let Some(name) = entry.file_name().to_str() else {
-            continue;
-        };
-        if super::Ecosystem::from_file(name) != Ecosystem::Unknown
-            || matches!(
-                name,
-                "pnpm-lock.yaml"
-                    | "npm-shrinkwrap.json"
-                    | "uv.lock"
-                    | "poetry.lock"
-                    | "Pipfile.lock"
-                    | "bun.lock"
-                    | "bun.lockb"
-                    | "packages.lock.json"
-            )
-        {
-            manifests.insert(entry.into_path());
-        }
-    }
-
-    let analyzer = SupplyChainAnalyzer::new();
-    let mut deps = Vec::new();
-    if manifests.is_empty() {
-        gaps.push("No dependency manifests were found in the scanned project".into());
-    }
-    for path in &manifests {
-        let label = path.strip_prefix(root)?.display();
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
-        let beside = |name| manifests.contains(&path.with_file_name(name));
-        // Prefer each manager's resolved dependency graph, per workspace directory.
-        if (name == "Cargo.toml" && beside("Cargo.lock"))
-            || (name == "package.json"
-                && (beside("package-lock.json") || beside("npm-shrinkwrap.json")))
-            || (name == "package-lock.json" && beside("npm-shrinkwrap.json"))
-            || (name == "go.sum" && beside("go.mod"))
-        {
-            continue;
-        }
-        let meta = path.symlink_metadata()?;
-        if !meta.is_file() || meta.len() > limits.max_file_size || path.canonicalize()? != *path {
-            gaps.push(format!(
-                "{label}: manifest is linked, unavailable or exceeds the file-size limit"
-            ));
-            continue;
-        }
-        let parsed = match name {
-            "Cargo.lock" => analyzer.parse_cargo_lock(path),
-            "package-lock.json" | "npm-shrinkwrap.json" => {
-                analyzer.parse_package_lock_content(&std::fs::read_to_string(path)?)
-            }
-            "Cargo.toml" | "package.json" => {
-                gaps.push(format!("{label}: no resolved lockfile in this directory; transitive versions are unverified"));
-                if name == "Cargo.toml" {
-                    analyzer.parse_cargo_toml(path)
-                } else {
-                    analyzer.parse_package_json(path)
-                }
-            }
-            "requirements.txt" => {
-                let contents = std::fs::read_to_string(path)?;
-                if contents
-                    .lines()
-                    .any(|line| line.trim_start().starts_with('-'))
-                {
-                    gaps.push(format!(
-                        "{label}: included requirements and pip options are unresolved"
-                    ));
-                }
-                gaps.push(format!(
-                    "{label}: only explicitly listed versions can be checked"
-                ));
-                analyzer.parse_requirements_content(&contents)
-            }
-            "go.mod" => {
-                let contents = std::fs::read_to_string(path)?;
-                if contents
-                    .lines()
-                    .any(|line| line.split_whitespace().next() == Some("replace"))
-                {
-                    gaps.push(format!(
-                        "{label}: Go replacements require a resolved module inventory"
-                    ));
-                    continue;
-                }
-                Ok(analyzer.parse_go_mod_content(&contents))
-            }
-            _ => {
-                gaps.push(format!("{label}: unsupported dependency manifest"));
-                continue;
-            }
-        };
-        match parsed {
-            Ok(found) => {
-                let available = limits.max_index_files.saturating_sub(deps.len());
-                if found.len() > available {
-                    deps.extend(found.into_iter().take(available));
-                    gaps.push(format!("{label}: dependency limit reached; additional packages and manifests were not checked"));
-                    break;
-                }
-                deps.extend(found);
-            }
-            Err(error) => gaps.push(format!("{label}: {error}")),
-        }
-    }
-    Ok(Inventory { deps, gaps })
-}
+mod inventory;
+pub(crate) use inventory::project_inventory;
 
 impl AdvisoryScan {
     pub(crate) fn upgrade_summary(&self) -> String {
@@ -277,13 +125,19 @@ fn query(dep: &Dependency) -> Option<Value> {
     }
     let version = dep.version.strip_prefix("==").unwrap_or(&dep.version);
     let version = version.strip_prefix('=').unwrap_or(version);
-    if matches!(dep.ecosystem, Ecosystem::Npm | Ecosystem::Cargo)
-        && semver::Version::parse(version.strip_prefix('v').unwrap_or(version)).is_err()
+    let version = match dep.ecosystem {
+        Ecosystem::Npm | Ecosystem::Go => version.strip_prefix('v').unwrap_or(version),
+        _ => version,
+    };
+    if matches!(
+        dep.ecosystem,
+        Ecosystem::Npm | Ecosystem::Cargo | Ecosystem::Go
+    ) && semver::Version::parse(version).is_err()
     {
         return None;
     }
     if dep.ecosystem == Ecosystem::Npm
-        && dep.source.as_deref().is_some_and(|source| {
+        && dep.source.as_deref().is_none_or(|source| {
             reqwest::Url::parse(source).ok().is_none_or(|url| {
                 !matches!(url.scheme(), "https" | "http")
                     || !matches!(
@@ -302,29 +156,76 @@ fn query(dep: &Dependency) -> Option<Value> {
     {
         return None;
     }
-    Some(json!({"package":{"ecosystem":ecosystem,"name":dep.name},"version":version}))
+    let name = if dep.ecosystem == Ecosystem::PyPI {
+        normalized_name(dep.ecosystem, &dep.name)
+    } else {
+        dep.name.clone()
+    };
+    Some(json!({"package":{"ecosystem":ecosystem,"name":name},"version":version}))
+}
+
+fn normalized_name(ecosystem: Ecosystem, name: &str) -> String {
+    match ecosystem {
+        Ecosystem::Cargo => name.replace('_', "-").to_ascii_lowercase(),
+        Ecosystem::PyPI => name
+            .split(['-', '_', '.'])
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("-")
+            .to_ascii_lowercase(),
+        Ecosystem::NuGet => name.to_ascii_lowercase(),
+        _ => name.to_owned(),
+    }
+}
+
+/// Bound both chunked and length-delimited responses, including the aggregate
+/// retained by a lookup containing many valid pages or records.
+async fn bounded_json<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+    remaining: &mut usize,
+) -> Result<T> {
+    let mut response = response.error_for_status()?;
+    let limit = MAX_RESPONSE_BYTES.min(*remaining);
+    ensure!(
+        response
+            .content_length()
+            .is_none_or(|len| len <= limit as u64),
+        "OSV response size limit exceeded"
+    );
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            chunk.len() <= limit - bytes.len(),
+            "OSV response size limit exceeded"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    *remaining -= bytes.len();
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 async fn query_ids(
     client: &reqwest::Client,
     base: &str,
     queries: &[Value],
+    remaining: &mut usize,
 ) -> Result<Vec<Vec<String>>> {
     let mut matches = vec![Vec::new(); queries.len()];
     for start in (0..queries.len()).step_by(100) {
         let end = (start + 100).min(queries.len());
         let mut pending: Vec<_> = (start..end).map(|i| (i, queries[i].clone())).collect();
         let mut seen = HashSet::new();
+        let mut pages = 0;
         while !pending.is_empty() {
+            ensure!(pages < MAX_PAGES_PER_BATCH, "OSV page limit exceeded");
+            pages += 1;
             let body: Vec<_> = pending.iter().map(|(_, q)| q).collect();
-            let batch: Batch = client
+            let response = client
                 .post(format!("{base}/querybatch"))
                 .json(&json!({"queries": body}))
                 .send()
-                .await?
-                .error_for_status()?
-                .json()
                 .await?;
+            let batch: Batch = bounded_json(response, remaining).await?;
             ensure!(
                 batch.results.len() == pending.len(),
                 "OSV returned an incomplete batch"
@@ -356,6 +257,8 @@ struct Record {
     #[serde(default)]
     affected: Vec<Affected>,
     #[serde(default)]
+    severity: Vec<Severity>,
+    #[serde(default)]
     references: Vec<Link>,
     #[serde(default)]
     database_specific: Value,
@@ -363,9 +266,11 @@ struct Record {
 
 #[derive(Deserialize)]
 struct Affected {
-    package: Package,
+    package: Option<Package>,
     #[serde(default)]
     ranges: Vec<Range>,
+    #[serde(default)]
+    severity: Vec<Severity>,
     #[serde(default)]
     ecosystem_specific: Value,
 }
@@ -389,16 +294,42 @@ struct Link {
     url: String,
 }
 
+#[derive(Deserialize)]
+struct Severity {
+    #[serde(rename = "type")]
+    kind: String,
+    score: String,
+}
+
+impl Severity {
+    fn cvss_score(&self) -> Option<f64> {
+        match self.kind.as_str() {
+            "CVSS_V3" => Some(self.score.parse::<cvss::v3::Vector>().ok()?.score().value()),
+            "CVSS_V4" => Some(self.score.parse::<cvss::v4::Vector>().ok()?.score().value()),
+            _ => None,
+        }
+    }
+}
+
 impl Record {
     fn finding(&self, dep: &Dependency) -> Vulnerability {
+        let name = normalized_name(dep.ecosystem, &dep.name);
         let relevant: Vec<_> = self
             .affected
             .iter()
             .filter(|a| {
-                a.package.name.eq_ignore_ascii_case(&dep.name)
-                    && Some(a.package.ecosystem.as_str()) == ecosystem_name(dep.ecosystem)
+                a.package.as_ref().is_some_and(|p| {
+                    Some(p.ecosystem.as_str()) == ecosystem_name(dep.ecosystem)
+                        && normalized_name(dep.ecosystem, &p.name) == name
+                })
             })
             .collect();
+        let cvss_score = relevant
+            .iter()
+            .flat_map(|a| &a.severity)
+            .chain(&self.severity)
+            .filter_map(Severity::cvss_score)
+            .reduce(f64::max);
         let severity = std::iter::once(&self.database_specific)
             .chain(relevant.iter().map(|a| &a.ecosystem_specific))
             .filter_map(|v| v["severity"].as_str())
@@ -409,6 +340,7 @@ impl Record {
                 "LOW" => VulnSeverity::Low,
                 _ => VulnSeverity::Unknown,
             })
+            .chain(cvss_score.map(VulnSeverity::from_cvss))
             .max()
             .unwrap_or(VulnSeverity::Unknown);
         let fixed_versions = relevant
@@ -424,7 +356,7 @@ impl Record {
             summary: self.summary.clone().unwrap_or_else(|| self.id.clone()),
             details: self.details.clone(),
             severity,
-            cvss_score: None,
+            cvss_score,
             affected_versions: vec![dep.version.clone()],
             fixed_versions,
             references: self.references.iter().map(|r| r.url.clone()).collect(),
@@ -435,13 +367,16 @@ impl Record {
 }
 
 pub(crate) async fn scan(deps: &[Dependency]) -> Result<AdvisoryScan> {
-    tokio::time::timeout(Duration::from_secs(120), lookup(API, deps))
-        .await
-        .context("OSV scan timed out; advisory coverage is incomplete")?
-        .context("OSV scan unavailable; advisory coverage is incomplete")
+    tokio::time::timeout(
+        Duration::from_secs(120),
+        lookup(API, deps, MAX_LOOKUP_BYTES),
+    )
+    .await
+    .context("OSV scan timed out; advisory coverage is incomplete")?
+    .context("OSV scan unavailable; advisory coverage is incomplete")
 }
 
-async fn lookup(base: &str, deps: &[Dependency]) -> Result<AdvisoryScan> {
+async fn lookup(base: &str, deps: &[Dependency], byte_limit: usize) -> Result<AdvisoryScan> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()?;
@@ -453,7 +388,7 @@ async fn lookup(base: &str, deps: &[Dependency]) -> Result<AdvisoryScan> {
         if let Some(q) = query(dep) {
             let key = (
                 dep.ecosystem,
-                dep.name.as_str(),
+                normalized_name(dep.ecosystem, &dep.name),
                 q["version"].as_str().unwrap_or_default().to_owned(),
             );
             if seen.insert(key) {
@@ -464,31 +399,40 @@ async fn lookup(base: &str, deps: &[Dependency]) -> Result<AdvisoryScan> {
             skipped.insert(format!("{:?}: {} {}", dep.ecosystem, dep.name, dep.version));
         }
     }
-    let matches = query_ids(&client, base, &queries).await?;
-    let mut records = HashMap::<String, Record>::new();
+    let mut remaining = byte_limit;
+    let matches = query_ids(&client, base, &queries, &mut remaining).await?;
+    let mut records = HashMap::new();
+    let mut finding_budget = byte_limit;
     let mut findings = Vec::new();
-    for (dep, ids) in selected.iter().copied().zip(matches) {
+    for (dep, mut ids) in selected.iter().copied().zip(matches) {
         let mut vulnerabilities = Vec::new();
+        ids.sort_unstable();
+        ids.dedup();
         for id in ids {
-            if !records.contains_key(&id) {
-                ensure!(
-                    !id.is_empty()
-                        && id
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b":-_.".contains(&b)),
-                    "Invalid OSV advisory ID"
-                );
-                let record: Record = client
-                    .get(format!("{base}/vulns/{id}"))
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .json()
-                    .await?;
-                ensure!(record.id == id, "OSV returned a mismatched advisory");
-                records.insert(id.clone(), record);
-            }
-            vulnerabilities.push(records[&id].finding(dep));
+            let entry = records.entry(id);
+            let (record, size) = match entry {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let id = entry.key();
+                    ensure!(
+                        !matches!(id.as_str(), "" | "." | "..")
+                            && id
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b":-_.".contains(&b)),
+                        "Invalid OSV advisory ID"
+                    );
+                    let response = client.get(format!("{base}/vulns/{id}")).send().await?;
+                    let before = remaining;
+                    let record: Record = bounded_json(response, &mut remaining).await?;
+                    ensure!(record.id == *id, "OSV returned a mismatched advisory");
+                    entry.insert((record, before - remaining))
+                }
+            };
+            // A single cached advisory may be expanded for many package versions.
+            finding_budget = finding_budget
+                .checked_sub(*size)
+                .context("OSV findings exceed the size limit")?;
+            vulnerabilities.push(record.finding(dep));
         }
         if let Some(risk_level) = vulnerabilities.iter().map(|v| v.severity).max() {
             findings.push(DependencyVuln {
@@ -508,7 +452,14 @@ async fn lookup(base: &str, deps: &[Dependency]) -> Result<AdvisoryScan> {
 
 /// Verify candidate versions against all current OSV records for the package.
 pub(crate) async fn upgrades(deps: &[Dependency]) -> Result<AdvisoryScan> {
-    let mut result = scan(deps).await?;
+    tokio::time::timeout(Duration::from_secs(120), lookup_upgrades(API, deps))
+        .await
+        .context("OSV upgrade verification timed out")?
+        .context("OSV upgrade verification incomplete")
+}
+
+async fn lookup_upgrades(base: &str, deps: &[Dependency]) -> Result<AdvisoryScan> {
+    let mut result = lookup(base, deps, MAX_LOOKUP_BYTES).await?;
     let mut candidates = Vec::new();
     for (index, found) in result.findings.iter().enumerate() {
         let current = semver::Version::parse(
@@ -530,9 +481,15 @@ pub(crate) async fn upgrades(deps: &[Dependency]) -> Result<AdvisoryScan> {
         versions.dedup();
         for version in versions {
             let mut dep = found.dependency.clone();
-            dep.version = version.to_string();
+            dep.version = if dep.ecosystem == Ecosystem::Cargo
+                && dep.source.as_deref() == Some("https://crates.io")
+            {
+                format!("={version}")
+            } else {
+                version.to_string()
+            };
             if let Some(q) = query(&dep) {
-                candidates.push((index, dep.version, q));
+                candidates.push((index, version.to_string(), q));
             }
         }
     }
@@ -540,10 +497,8 @@ pub(crate) async fn upgrades(deps: &[Dependency]) -> Result<AdvisoryScan> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()?;
-    let checks = tokio::time::timeout(Duration::from_secs(120), query_ids(&client, API, &queries))
-        .await
-        .context("OSV upgrade verification timed out")?
-        .context("OSV upgrade verification incomplete")?;
+    let mut remaining = MAX_LOOKUP_BYTES;
+    let checks = query_ids(&client, base, &queries, &mut remaining).await?;
     for ((index, version, _), ids) in candidates.into_iter().zip(checks) {
         if ids.is_empty() {
             result.findings[index].upgrade_to.get_or_insert(version);
@@ -561,9 +516,285 @@ mod tests {
     };
 
     #[test]
+    fn resolves_only_workspace_members_in_the_locked_workspace() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = crate::persist::canonicalize_repository(dir.path())?;
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers=['crates/*']\nexclude=['crates/separate']",
+        )?;
+        std::fs::write(
+            root.join("Cargo.lock"),
+            "[[package]]\nname='app'\nversion='1.0.0'",
+        )?;
+        for project in ["app", "separate", "new"] {
+            std::fs::create_dir_all(root.join("crates").join(project))?;
+            let name = if project == "new" { "new" } else { "app" };
+            std::fs::write(root.join("crates").join(project).join("Cargo.toml"),
+                format!("[package]\nname='{name}'\nversion='1.0.0'\n[dependencies]\n{project}-dep='=1.0.0'"))?;
+        }
+        let standalone = root.join("standalone");
+        std::fs::create_dir_all(&standalone)?;
+        std::fs::write(
+            standalone.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='1.0.0'\n[dependencies]\nstandalone_dep='=1.0.0'",
+        )?;
+        let inherited = root.join("crates").join("inherited");
+        std::fs::create_dir_all(&inherited)?;
+        std::fs::write(
+            inherited.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='1.0.0'\nworkspace='../another-workspace'",
+        )?;
+        let inventory = project_inventory(&root, crate::ignore::IndexLimits::default())?;
+        assert!(inventory.gaps.iter().any(|g| g.contains("inherited")));
+        assert!(inventory.gaps.iter().any(|g| g.contains("standalone")));
+        assert!(inventory.deps.iter().any(|d| d.name == "standalone_dep"));
+        assert!(!inventory
+            .gaps
+            .iter()
+            .any(|g| g.replace('\\', "/").contains("crates/app/Cargo.toml")));
+        assert!(inventory.gaps.iter().any(|g| g.contains("separate")));
+        assert!(inventory.gaps.iter().any(|g| g.contains("new")));
+        assert!(!inventory.deps.iter().any(|d| d.name == "app-dep"));
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_lock_covers_inherited_and_transitive_path_members() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = crate::persist::canonicalize_repository(dir.path())?;
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers=['./app']\n[workspace.package]\nversion='1.0.0'\n[workspace.dependencies]\nlib={path='libs/lib'}")?;
+        std::fs::write(
+            root.join("Cargo.lock"),
+            ["app", "lib", "inner"]
+                .map(|n| format!("[[package]]\nname='{n}'\nversion='1.0.0'\n"))
+                .join(""),
+        )?;
+        for (path, name, deps) in [
+            (
+                "app",
+                "app",
+                "[target.'cfg(unix)'.dependencies]\nlib.workspace=true",
+            ),
+            ("libs/lib", "lib", "[dependencies]\ninner={path='../inner'}"),
+            ("libs/inner", "inner", ""),
+        ] {
+            std::fs::create_dir_all(root.join(path))?;
+            std::fs::write(
+                root.join(path).join("Cargo.toml"),
+                format!("[package]\nname='{name}'\nversion.workspace=true\n{deps}"),
+            )?;
+        }
+        let inventory = project_inventory(&root, crate::ignore::IndexLimits::default())?;
+        assert!(inventory.gaps.is_empty(), "{:?}", inventory.gaps);
+        Ok(())
+    }
+
+    #[test]
+    fn canonicalizes_registry_versions_and_requires_npm_lock_provenance() -> Result<()> {
+        let deps = super::super::SupplyChainAnalyzer::new().parse_package_lock_content(
+            r#"{"packages":{"node_modules/private":{"version":"1.2.3"},"node_modules/public":{"version":"v1.2.3","resolved":"https://registry.npmjs.org/public/-/public-1.2.3.tgz"}}}"#
+        ).map_err(anyhow::Error::msg)?;
+        assert!(query(&deps[0]).is_none());
+        assert_eq!(query(&deps[1]).unwrap()["version"], "1.2.3");
+        assert_eq!(
+            query(&Dependency::new(
+                "example.org/module",
+                "v1.2.3",
+                Ecosystem::Go
+            ))
+            .unwrap()["version"],
+            "1.2.3"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn matches_ecosystem_names_and_scores_cvss_vectors() -> Result<()> {
+        for (ecosystem, package, affected, score_type, vector, score) in [
+            (
+                Ecosystem::Cargo,
+                "my_crate",
+                "MY-crate",
+                "CVSS_V3",
+                "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+                9.8,
+            ),
+            (
+                Ecosystem::PyPI,
+                "My..Python_Pkg",
+                "my-python-pkg",
+                "CVSS_V4",
+                "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:H/SI:H/SA:H",
+                10.0,
+            ),
+        ] {
+            let record: Record = serde_json::from_value(json!({"id":"OSV-1",
+                "severity":[{"type":score_type,"score":vector}],
+                "affected":[{"package":{"name":affected,"ecosystem":ecosystem_name(ecosystem)},
+                "ranges":[{"type":"SEMVER","events":[{"fixed":"2.0.0"}]}]}]}))?;
+            let finding = record.finding(&Dependency::new(package, "1.0.0", ecosystem));
+            assert_eq!(finding.fixed_versions, ["2.0.0"]);
+            assert_eq!(finding.cvss_score, Some(score));
+            assert_eq!(finding.severity, VulnSeverity::Critical);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_git_and_registry_records_use_only_the_matching_package() -> Result<()> {
+        let record: Record = serde_json::from_value(json!({"id":"OSV-1","affected":[
+            {"ranges":[{"type":"GIT","events":[{"fixed":"abc123"}]}]},
+            {"package":{"ecosystem":"Go","name":"example.org/module"},
+             "ecosystem_specific":{"severity":"LOW"}},
+            {"package":{"ecosystem":"Go","name":"example.org/Module"},
+             "severity":[{"type":"CVSS_V3","score":"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}],
+             "ranges":[{"type":"SEMVER","events":[{"fixed":"1.2.0"}]}]}]}))?;
+        let finding = record.finding(&Dependency::new(
+            "example.org/module",
+            "v1.1.0",
+            Ecosystem::Go,
+        ));
+        assert_eq!(finding.severity, VulnSeverity::Low);
+        assert!(finding.cvss_score.is_none());
+        assert!(finding.fixed_versions.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_dot_segments_in_advisory_ids() -> Result<()> {
+        for id in [".", ".."] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let base = format!("http://{}", listener.local_addr()?);
+            let app = Router::new()
+                .route(
+                    "/querybatch",
+                    post(move || async move { Json(json!({"results":[{"vulns":[{"id":id}]}]})) }),
+                )
+                .fallback(get(move || async move { Json(json!({"id":id})) }));
+            let server = tokio::spawn(async move { axum::serve(listener, app).await });
+            let dep = Dependency::new("example", "1.0.0", Ecosystem::Go);
+            let scan = lookup(&base, &[dep], MAX_LOOKUP_BYTES).await;
+            server.abort();
+            assert!(scan
+                .unwrap_err()
+                .to_string()
+                .contains("Invalid OSV advisory ID"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn verifies_fixes_for_exact_cargo_manifest_versions() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let app = Router::new().route("/querybatch", post(|Json(body): Json<Value>| async move {
+            let queries = body["queries"].as_array().unwrap();
+            let results: Vec<_> = queries.iter().map(|q| match q["version"].as_str() {
+                Some("1.0.0" | "1.1.0") => json!({"vulns":[{"id":"OSV-1"}]}),
+                Some("2.0.0") => json!({}),
+                other => panic!("unexpected version {other:?}")
+            }).collect();
+            Json(json!({"results":results}))
+        })).route("/vulns/OSV-1", get(|| async {
+            Json(json!({"id":"OSV-1","affected":[{"package":{"name":"example","ecosystem":"crates.io"},
+                "ranges":[{"type":"SEMVER","events":[{"fixed":"1.1.0"},{"fixed":"2.0.0"}]}]}]}))
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut dep = Dependency::new("example", "=1.0.0", Ecosystem::Cargo);
+        dep.source = Some("https://crates.io".into());
+        let result = lookup_upgrades(&base, &[dep]).await?;
+        assert_eq!(result.findings[0].upgrade_to.as_deref(), Some("2.0.0"));
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_excessive_osv_pages_and_responses() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let app = Router::new()
+            .route(
+                "/querybatch",
+                post(|Json(body): Json<Value>| async move {
+                    let n: usize = body["queries"][0]["page_token"]
+                        .as_str()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or_default();
+                    Json(json!({"results":[{"next_page_token":(n + 1).to_string()}]}))
+                }),
+            )
+            .route(
+                "/oversize",
+                get(|| async { " ".repeat(MAX_RESPONSE_BYTES + 1) }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let dep = Dependency::new("example", "1.0.0", Ecosystem::Go);
+        assert!(lookup(&base, &[dep], MAX_LOOKUP_BYTES)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("page limit"));
+        let response = reqwest::get(format!("{base}/oversize")).await?;
+        let mut remaining = MAX_LOOKUP_BYTES;
+        let err = bounded_json::<Value>(response, &mut remaining)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("size limit"));
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cached_records_cannot_expand_past_the_findings_budget() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let app = Router::new()
+            .route(
+                "/querybatch",
+                post(|| async {
+                    Json(json!({"results":vec![json!({"vulns":[{"id":"OSV-1"}]}); 5]}))
+                }),
+            )
+            .route(
+                "/vulns/OSV-1",
+                get(|| async { Json(json!({"id":"OSV-1","details":"a".repeat(900)})) }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let deps: Vec<_> = (1..=5)
+            .map(|v| Dependency::new("example", &format!("1.0.{v}"), Ecosystem::Go))
+            .collect();
+        let err = lookup(&base, &deps, 2048).await.unwrap_err();
+        server.abort();
+        assert!(err.to_string().contains("OSV findings exceed"));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_manifest_does_not_discard_other_results() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = crate::persist::canonicalize_repository(dir.path())?;
+        let requirements = root.join("requirements.txt");
+        std::fs::write(&requirements, "requests==2.0.0")?;
+        let manifests = BTreeSet::from([root.join("package-lock.json"), requirements]);
+        let inventory = inventory::inventory_from_manifests(
+            &root,
+            crate::ignore::IndexLimits::default(),
+            manifests,
+            Vec::new(),
+        )?;
+        assert_eq!(inventory.deps[0].name, "requests");
+        assert!(inventory
+            .gaps
+            .iter()
+            .any(|s| s.contains("package-lock.json")));
+        Ok(())
+    }
+
+    #[test]
     fn project_inventory_includes_nested_v1_lock_and_reports_unsupported_inputs() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let root = dir.path().canonicalize()?;
+        let root = crate::persist::canonicalize_repository(dir.path())?;
         std::fs::create_dir(root.join("web"))?;
         std::fs::create_dir(root.join("vendor"))?;
         std::fs::write(
@@ -595,7 +826,7 @@ mod tests {
     #[test]
     fn inventory_marks_limits_and_rejects_unresolved_registry_names() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let root = dir.path().canonicalize()?;
+        let root = crate::persist::canonicalize_repository(dir.path())?;
         std::fs::write(root.join("Cargo.lock"), "version = 4")?;
         std::fs::write(
             root.join("package-lock.json"),
@@ -626,7 +857,7 @@ mod tests {
     #[test]
     fn cargo_manifest_queries_only_public_exact_versions_using_the_registry_name() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let root = dir.path().canonicalize()?;
+        let root = crate::persist::canonicalize_repository(dir.path())?;
         std::fs::write(
             root.join("Cargo.toml"),
             r#"[dependencies]
@@ -653,7 +884,7 @@ mod tests {
     fn manifest_symlinks_are_reported_without_reading_their_targets() -> Result<()> {
         let project = tempfile::tempdir()?;
         let outside = tempfile::tempdir()?;
-        let root = project.path().canonicalize()?;
+        let root = crate::persist::canonicalize_repository(project.path())?;
         let path = outside.path().join("package-lock.json");
         std::fs::write(
             &path,
@@ -707,7 +938,7 @@ mod tests {
                 Json(json!({"results":[{"vulns":[{"id":"OSV-1"}],"next_page_token":"second"}]}))
             } else {
                 assert_eq!(query["page_token"], "second");
-                Json(json!({"results":[{"vulns":[{"id":"OSV-2"}]}]}))
+                Json(json!({"results":[{"vulns":[{"id":"OSV-1"},{"id":"OSV-2"}]}]}))
             }
         })).route("/vulns/:id", get(|axum::extract::Path(id): axum::extract::Path<String>| async move {
             Json(json!({"id":id,"summary":"reported record","database_specific":{"severity":"HIGH"},"affected":[{"package":{"name":"example","ecosystem":"crates.io"},"ranges":[{"type":"SEMVER","events":[{"fixed":"3.0.0"}]}]}]}))
@@ -717,7 +948,7 @@ mod tests {
         dep.source = Some("registry+https://github.com/rust-lang/crates.io-index".into());
         let mut unresolved = dep.clone();
         unresolved.version = "^2".into();
-        let scan = lookup(&base, &[dep, unresolved]).await?;
+        let scan = lookup(&base, &[dep, unresolved], MAX_LOOKUP_BYTES).await?;
         assert_eq!(scan.queried, 1);
         assert_eq!(scan.skipped.len(), 1);
         assert_eq!(scan.findings[0].vulnerabilities.len(), 2);
@@ -739,8 +970,8 @@ mod tests {
             post(|| async { Json(json!({"results":[]})) }),
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
-        let dep = Dependency::new("example", "1.0.0", Ecosystem::Npm);
-        assert!(lookup(&base, &[dep]).await.is_err());
+        let dep = Dependency::new("example", "1.0.0", Ecosystem::Go);
+        assert!(lookup(&base, &[dep], MAX_LOOKUP_BYTES).await.is_err());
         server.abort();
         Ok(())
     }

@@ -68,8 +68,13 @@ detect_platform() {
 
 # Get latest release version
 get_latest_version() {
-    curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null | \
-        sed -nE 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' || echo ""
+    local releases="https://github.com/${REPO}/releases" redirect tag
+    redirect=$(curl -fsSI -o /dev/null -w '%{redirect_url}' "$releases/latest") || return 0
+    [[ $redirect == "$releases/tag/"* ]] || return 0
+    tag=${redirect#"$releases/tag/"}
+    if [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)*)?(\+[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)*)?$ ]]; then
+        printf '%s\n' "$tag"
+    fi
 }
 
 # Download and install
@@ -91,7 +96,8 @@ install_binary() (
     fi
 
     curl -fsSL "$url.sha256" -o "$tmpdir/checksum" || return 1
-    read -r expected _ < "$tmpdir/checksum" || return 1
+    IFS=$' \t\r' read -r expected _ < "$tmpdir/checksum" || [ -n "$expected" ] || return 1
+    expected=$(printf '%s' "$expected" | tr 'A-F' 'a-f')
     if command -v sha256sum >/dev/null; then
         actual=$(sha256sum "$tmpdir/archive") || return 1
     else
@@ -109,7 +115,7 @@ install_binary() (
     fi
     chmod +x "$tmpdir/$BINARY_NAME" || return 1
     reported=$("$tmpdir/$BINARY_NAME" --version) || return 1
-    if [ "$reported" != "narsil-mcp ${version#v}" ]; then
+    if [ "${reported%$'\r'}" != "narsil-mcp ${version#v}" ]; then
         echo "Unexpected executable version: $reported" >&2
         return 1
     fi
@@ -169,7 +175,7 @@ install_from_source() (
     cargo "${cargo_args[@]}" || return 1
     candidate="$staging/bin/$BINARY_NAME"
     reported=$("$candidate" --version) || return 1
-    if [ -n "$version" ] && [ "$reported" != "narsil-mcp ${version#v}" ]; then
+    if [ -n "$version" ] && [ "${reported%$'\r'}" != "narsil-mcp ${version#v}" ]; then
         echo "Unexpected executable version: $reported" >&2
         return 1
     fi

@@ -51,7 +51,7 @@ pub(super) fn settings_key(args: &ServerArgs) -> String {
     });
     let graph = cfg!(feature = "graph") && args.graph;
     let options = serde_json::json!({
-        "protocol": 2, "version": env!("CARGO_PKG_VERSION"),
+        "protocol": 3, "version": env!("CARGO_PKG_VERSION"),
         "build": [cfg!(feature = "graph"),cfg!(feature = "neural"),cfg!(feature = "frontend")],
         "git": args.git, "calls": args.call_graph, "persist": args.persist,
         "remote": args.remote, "streaming": args.streaming, "lsp": args.lsp,
@@ -131,7 +131,18 @@ impl Registry {
             let deadline = tokio::time::Instant::now() + BOOT_TIMEOUT;
             loop {
                 match lock.try_lock() {
-                    Ok(()) => break,
+                    Ok(()) => {
+                        // No owner holds this lease. Remove the previous address
+                        // before a replacement can acquire the lock and publish.
+                        match std::fs::remove_file(self.file(key, "json")) {
+                            Ok(()) => {}
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(error) => {
+                                return Err(error).context("Clearing stale project owner")
+                            }
+                        }
+                        break;
+                    }
                     Err(TryLockError::Error(error)) => return Err(error.into()),
                     Err(TryLockError::WouldBlock) => match std::fs::read(self.file(key, "json")) {
                         Ok(bytes) => return Ok(Some(serde_json::from_slice(&bytes)?)),
@@ -173,6 +184,7 @@ impl Registry {
                 .transpose()?;
             Some(HttpRequest {
                 port: args.http_port,
+                dev_origin: args.http_dev_origin,
                 token_tag,
             })
         } else {
@@ -184,13 +196,12 @@ impl Registry {
             gate.lock()?;
             gates.push(gate);
         }
-        let mut spawned = false;
         let mut checked_idle_owner = false;
 
         let deadline = tokio::time::Instant::now() + BOOT_TIMEOUT;
         let stream = loop {
-            let endpoint = match self.find_owner().await? {
-                Some(endpoint) => endpoint,
+            let (endpoint, joining) = match self.find_owner().await? {
+                Some(endpoint) => (endpoint, true),
                 None => {
                     let diagnostics = if args.verbose && !std::io::stderr().is_terminal() {
                         let path = self.file(&self.projects[0].0, "log");
@@ -202,10 +213,11 @@ impl Registry {
                         Stdio::null()
                     };
                     start_owner(diagnostics).await?;
-                    spawned = true;
-                    self.find_owner()
+                    let endpoint = self
+                        .find_owner()
                         .await?
-                        .context("The index owner exited during startup")?
+                        .context("The index owner exited during startup")?;
+                    (endpoint, false)
                 }
             };
             // A just-closed client may relaunch immediately with different
@@ -223,7 +235,7 @@ impl Registry {
                 "This project already has an active index owner with different engine settings. Use matching feature flags or close its current clients.");
             match timeout(
                 HANDSHAKE_TIMEOUT,
-                connect(&endpoint, &config, !spawned, args.reindex, args.watch, http),
+                connect(&endpoint, &config, joining, args.reindex, args.watch, http),
             )
             .await?
             {
@@ -315,15 +327,16 @@ impl Registry {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => return Err(error.into()),
             };
-            let dir = match prior.filter(|path| path.is_dir()) {
-                Some(existing) => existing,
+            let dir = match prior.as_deref().filter(|path| path.is_dir()) {
+                Some(existing) => persist::canonicalize_repository(existing)?,
                 None => {
                     std::fs::create_dir_all(requested)?;
-                    let chosen = requested.canonicalize()?;
-                    publish_private_file(&route, &serde_json::to_vec(&chosen)?)?;
-                    chosen
+                    persist::canonicalize_repository(requested)?
                 }
             };
+            if prior.as_deref().map(Path::as_os_str) != Some(dir.as_os_str()) {
+                publish_private_file(&route, &serde_json::to_vec(&dir)?)?;
+            }
             tracing::info!(project=%root.display(),cache=%dir.display(),"Using project index directory");
             result.insert(root.clone(), dir);
         }
@@ -436,6 +449,7 @@ struct HttpLease {
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct HttpRequest {
     port: u16,
+    dev_origin: bool,
     token_tag: Option<[u8; 32]>,
 }
 
@@ -445,7 +459,8 @@ impl Service {
         request: HttpRequest,
         config: ToolConfig,
     ) -> Result<Arc<HttpLease>> {
-        let access = HttpAccess::new(&self.engine, config, request.token_tag);
+        let access = HttpAccess::new(&self.engine, config, request.token_tag)
+            .with_dev_origin(request.dev_origin);
         let mut slot = self.http.lock().await;
         if let Some(existing) = slot.upgrade().filter(|lease| !lease.task.is_finished()) {
             ensure!(existing.port == request.port && existing.access == access,
@@ -685,4 +700,48 @@ async fn serve_client(mut socket: TcpStream, secret: Uuid, state: Arc<Service>) 
         });
     let (input, output) = socket.into_split();
     server.run_stream(input, output).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn probing_an_unlocked_project_removes_its_stale_endpoint() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let registry = Registry {
+            dir: dir.path().into(),
+            projects: vec![("project".into(), dir.path().into())],
+        };
+        let stale = registry.file("project", "json");
+        std::fs::write(&stale, "stale")?;
+        assert!(registry.find_owner().await?.is_none());
+        assert!(!stale.exists());
+        let lease = registry.claim("settings").await?;
+        assert_eq!(
+            registry.find_owner().await?.unwrap().secret,
+            lease.endpoint.secret
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cache_routes_migrate_to_the_portable_canonical_directory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let registry = Registry {
+            dir: dir.path().into(),
+            projects: vec![("project".into(), dir.path().into())],
+        };
+        let requested = dir.path().join("cache");
+        std::fs::create_dir(&requested)?;
+        let old = requested.canonicalize()?.join(".");
+        let route = registry.file("project", "cache");
+        std::fs::write(&route, serde_json::to_vec(&old)?)?;
+        let directories = registry.cache_directories(&dir.path().join("unused"))?;
+        let canonical = persist::canonicalize_repository(&requested)?;
+        assert_eq!(directories[dir.path()].as_os_str(), canonical.as_os_str());
+        let stored: PathBuf = serde_json::from_slice(&std::fs::read(route)?)?;
+        assert_eq!(stored.as_os_str(), canonical.as_os_str());
+        Ok(())
+    }
 }

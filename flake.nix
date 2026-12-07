@@ -67,7 +67,7 @@
             meta = with pkgs.lib; {
               description = "MCP server for code intelligence";
               homepage = "https://github.com/postrv/narsil-mcp";
-              license = licenses.mit;
+              license = with licenses; [ mit asl20 ];
               maintainers = [ ];
               mainProgram = "narsil-mcp";
             };

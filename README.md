@@ -7,7 +7,7 @@
 [![Tests](https://img.shields.io/badge/tests-passing-brightgreen.svg)](https://github.com/postrv/narsil-mcp)
 [![MCP](https://img.shields.io/badge/MCP-compatible-blue.svg)](https://modelcontextprotocol.io)
 
-A Rust-powered MCP (Model Context Protocol) server providing AI assistants with deep code understanding through 90 specialized tools.
+A Rust-powered MCP (Model Context Protocol) server providing AI assistants with deep code understanding. Its catalogue includes 93 tools, with availability determined by the transport, preset and enabled features.
 
 ## Why narsil-mcp?
 
@@ -252,7 +252,7 @@ After upgrading from 1.7.x, restart each editor’s MCP session so it launches t
 
 Simultaneous sessions with partially overlapping repository lists or incompatible engine settings receive a configuration error. Give these clients the same repository list and flags for features such as persistence, Git, and call graphs.
 
-`--http` binds to 127.0.0.1. The visualization can use its six read tools from the embedded UI or the local Vite development origin on port 5173. To enable other tools allowed by the requesting client's configuration, set `NARSIL_HTTP_TOKEN` in that client’s environment and send `Authorization: Bearer <token>`. Closing the last HTTP client releases the port.
+`--http` binds to 127.0.0.1. The embedded UI can use its six read tools from the listener’s own origin. When running the Vite development UI separately, add `--http-dev-origin` to allow `http://localhost:5173` and `http://127.0.0.1:5173`. To enable other tools allowed by the requesting client's configuration, set `NARSIL_HTTP_TOKEN` in that client’s environment and send `Authorization: Bearer <token>`. Closing the last HTTP client releases the port.
 
 ### Full Feature Set
 
@@ -317,27 +317,23 @@ narsil-mcp --repos ~/project --preset minimal
 
 #### Automatic Editor Detection
 
-narsil-mcp detects your editor and applies an optimal preset automatically:
+When you leave the preset unset, narsil-mcp uses the editor name from the MCP connection to select one. The number of tools advertised to your editor depends on the features and categories you enable.
 
-| Editor | Preset | Tools | Context Tokens | Why |
-|--------|--------|-------|----------------|-----|
-| **Zed** | Minimal | 26 | ~4,686 | Fast startup, minimal context |
-| **VS Code** | Balanced | 51 | ~8,948 | Good feature balance |
-| **Claude Desktop** | Full | 90 | ~12,001 | Maximum capabilities |
-
-**Token Savings:**
-- **Minimal preset:** 61% fewer tokens vs Full
-- **Balanced preset:** 25% fewer tokens vs Full
+| Editor | Preset | Tools offered |
+|--------|--------|---------------|
+| **Zed** | Minimal | Core repository, symbol and search tools |
+| **VS Code** | Balanced | Core tools plus selected analysis and integration tools |
+| **Claude Desktop** | Full | All MCP tools available with the current settings |
 
 #### Presets
 
 Choose a preset based on your use case:
 
 ```bash
-# Minimal - Fast, lightweight (Zed, Cursor)
+# Minimal - Fast, lightweight (Zed)
 narsil-mcp --repos ~/project --preset minimal
 
-# Balanced - Good defaults (VS Code, IntelliJ)
+# Balanced - Good defaults (VS Code, Cursor, IntelliJ)
 narsil-mcp --repos ~/project --preset balanced --git --call-graph
 
 # Full - All features (Claude Desktop, comprehensive analysis)
@@ -569,7 +565,7 @@ cd /path/to/project
 claude
 ```
 
-Using `.` for `--repos` automatically indexes the current directory. Claude now has access to 90 code intelligence tools.
+Using `.` for `--repos` automatically indexes the current directory. Claude can then query the project with the tools enabled by your preset and server flags.
 
 Add `--persist` to reuse the project snapshot after restarting your editors.
 
@@ -1164,7 +1160,7 @@ cargo build --release --features graph,frontend
 - **Infrastructure as Code scanning** - New `iac.yaml` rules for Terraform, CloudFormation, Kubernetes
 - **Language-specific security rules** - New rules for Go, Java, C#, Kotlin, Bash
 - **6 new languages** - Erlang, Elm, Fortran, PowerShell, Nix, Groovy
-- **93 catalogue entries** - Up from 79 with new SPARQL, CCG, and analysis capabilities
+- **90 tools total** - Up from 79 with new SPARQL, CCG, and analysis capabilities
 
 ### v1.2.x
 

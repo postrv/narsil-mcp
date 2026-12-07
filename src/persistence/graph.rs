@@ -488,7 +488,9 @@ impl KnowledgeGraph {
             }
         }
         for alias in aliases {
-            for old in Self::generated_facts(&self.store, Some(&alias))? {
+            for old in
+                Self::generated_facts(|s, p, o, g| tx.quads_for_pattern(s, p, o, g), Some(&alias))?
+            {
                 tx.remove(&old);
             }
         }
@@ -648,6 +650,27 @@ impl KnowledgeGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_fact_selection_uses_the_publish_transaction() -> Result<()> {
+        let graph = KnowledgeGraph::in_memory()?;
+        let root = NamedNode::new(format!("{CODE_BASE_IRI}project"))?;
+        let marker = Quad::new(
+            root.clone(),
+            KnowledgeGraph::narsil_node("indexGeneration"),
+            Literal::new_simple_literal("staged"),
+            KnowledgeGraph::narsil_node("indexMetadata"),
+        );
+        let mut tx = graph.store.start_transaction()?;
+        tx.insert(&marker);
+        let generated = KnowledgeGraph::generated_facts(
+            |s, p, o, g| tx.quads_for_pattern(s, p, o, g),
+            Some(&root),
+        )?;
+        assert!(generated.contains(&marker));
+        assert!(!graph.store.contains(&marker)?);
+        Ok(())
+    }
 
     #[test]
     fn replacing_a_project_removes_old_files_and_preserves_siblings() -> Result<()> {

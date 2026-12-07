@@ -10,7 +10,8 @@ Build with the `frontend` feature to embed the visualization UI in the binary:
 
 ```bash
 # Build with embedded frontend
-cargo build --release --features frontend
+npm --prefix frontend ci && npm --prefix frontend run build
+cargo build --locked --release --features frontend
 
 # Run with HTTP server (MCP server still works on stdio)
 ./target/release/narsil-mcp --repos ~/project --http --call-graph
@@ -25,8 +26,8 @@ The MCP server runs on stdio while the HTTP server runs in the background, so yo
 For frontend development, run the backend and frontend separately:
 
 ```bash
-# Terminal 1: Start the API server
-./target/release/narsil-mcp --repos ~/project --http --call-graph
+# Terminal 1: Start the API server for the local Vite development origin
+./target/release/narsil-mcp --repos ~/project --http --http-dev-origin --call-graph
 
 # Terminal 2: Start the frontend dev server
 cd frontend
@@ -54,7 +55,7 @@ When `--http` is enabled:
 |----------|-------------|
 | `GET /health` | Server health check |
 | `GET /tools` | List available tools |
-| `POST /tools/call` | Execute any MCP tool |
+| `POST /tools/call` | Call a visualization tool, or another enabled tool with a bearer token |
 | `GET /graph?repo=...&view=call&depth=3` | Get graph visualization data |
 
 ### Graph Endpoint Parameters

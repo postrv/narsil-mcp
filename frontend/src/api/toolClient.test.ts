@@ -361,7 +361,7 @@ describe('findSymbols', () => {
 
     expect(mockCallTool).toHaveBeenCalledWith({
       tool: 'find_symbols',
-      args: { repo: 'test-repo', path: 'src/main.rs', kind: 'function' },
+      args: { repo: 'test-repo', file_pattern: 'src/main.rs', symbol_type: 'function' },
     });
   });
 });

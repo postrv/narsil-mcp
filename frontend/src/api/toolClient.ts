@@ -97,8 +97,8 @@ export async function findSymbols(
   opts?: { path?: string; kind?: string }
 ): Promise<SymbolInfo[]> {
   const args: Record<string, unknown> = { repo };
-  if (opts?.path) args.path = opts.path;
-  if (opts?.kind) args.kind = opts.kind;
+  if (opts?.path) args.file_pattern = opts.path;
+  if (opts?.kind) args.symbol_type = opts.kind;
 
   const resp = await codeIntelClient.callTool({
     tool: 'find_symbols',
