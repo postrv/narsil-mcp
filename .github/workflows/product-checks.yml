@@ -42,8 +42,14 @@ jobs:
         run: |
           git diff --exit-code HEAD
           test -z "$(git ls-files --others --exclude-standard)"
+          touch src/package-check.rs.bak tests/package-check.rs.orig tests/.DS_Store
           # Cargo treats the generated and gitignored web bundle as dirty.
           cargo package --locked --no-verify --allow-dirty
+          tar -tzf target/package/narsil-mcp-*.crate > "$RUNNER_TEMP/crate-files"
+          if grep -E '/(\.DS_Store|package-check\.rs\.(bak|orig))$' "$RUNNER_TEMP/crate-files"; then
+            echo 'The crate includes local editor files.' >&2
+            exit 1
+          fi
           tar -xzf target/package/narsil-mcp-*.crate -C "$RUNNER_TEMP"
           cargo install --locked --path "$RUNNER_TEMP"/narsil-mcp-*/ --features frontend --root "$RUNNER_TEMP/installed"
           python3 scripts/test-embedded-ui.py "$RUNNER_TEMP/installed/bin/narsil-mcp"

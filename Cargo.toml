@@ -14,6 +14,7 @@ include = [
     "/src/**", "/rules/**", "/ontology/**", "/configs/**", "/config/**", "/schema/**",
     "/examples/**", "/benches/**", "/tests/**", "/test-fixtures/**", "/frontend/dist/**",
     "/build.rs", "/Cargo.lock", "/README.md", "/LICENSE-*",
+    "!**/.DS_Store", "!**/*.bak", "!**/*.orig",
 ]
 
 [features]
