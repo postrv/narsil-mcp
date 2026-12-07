@@ -116,22 +116,40 @@ impl HybridSearchEngine {
     /// Perform hybrid search combining BM25 and TF-IDF results
     /// Searches are run in parallel for better performance
     pub fn search(&self, query: &str, limit: usize) -> Vec<HybridResult> {
-        let candidate_limit = limit * self.config.candidate_multiplier;
+        self.search_matching(query, limit, "hybrid", |_| true)
+    }
 
-        // Run BM25 and TF-IDF searches in parallel using rayon::join
-        let (bm25_results, tfidf_results) = rayon::join(
-            || self.bm25_index.search(query, candidate_limit),
-            || self.tfidf_engine.find_similar_code(query, candidate_limit),
-        );
-
-        // Combine using RRF
-        self.reciprocal_rank_fusion(bm25_results, tfidf_results, query, limit)
+    pub(crate) fn search_matching(
+        &self,
+        query: &str,
+        limit: usize,
+        mode: &str,
+        include: impl Fn(&str) -> bool + Sync,
+    ) -> Vec<HybridResult> {
+        let bm25 = |k| {
+            self.bm25_index
+                .inner
+                .read()
+                .search_matching(query, k, &include)
+        };
+        let tfidf = |k| self.tfidf_engine.find_similar_matching(query, k, &include);
+        match mode {
+            "bm25" => Self::bm25_results(bm25(limit)),
+            "tfidf" => Self::tfidf_results(tfidf(limit)),
+            _ => {
+                let k = limit.saturating_mul(self.config.candidate_multiplier);
+                let (keywords, similar) = rayon::join(|| bm25(k), || tfidf(k));
+                self.reciprocal_rank_fusion(keywords, similar, query, limit)
+            }
+        }
     }
 
     /// Perform BM25-only search
     pub fn search_bm25(&self, query: &str, limit: usize) -> Vec<HybridResult> {
-        let results = self.bm25_index.search(query, limit);
+        self.search_matching(query, limit, "bm25", |_| true)
+    }
 
+    fn bm25_results(results: Vec<SearchResult>) -> Vec<HybridResult> {
         results
             .into_iter()
             .enumerate()
@@ -153,8 +171,10 @@ impl HybridSearchEngine {
 
     /// Perform TF-IDF-only search
     pub fn search_tfidf(&self, query: &str, limit: usize) -> Vec<HybridResult> {
-        let results = self.tfidf_engine.find_similar_code(query, limit);
+        self.search_matching(query, limit, "tfidf", |_| true)
+    }
 
+    fn tfidf_results(results: Vec<SimilarityResult>) -> Vec<HybridResult> {
         results
             .into_iter()
             .enumerate()
@@ -287,21 +307,12 @@ impl HybridSearchEngine {
             _ => DocType::Other,
         };
 
-        let search_doc = SearchDocument {
-            id: chunk.id.clone(),
-            file_path: chunk.file_path.clone(),
-            content: chunk.content.clone(),
-            doc_type,
-            start_line: chunk.start_line,
-            end_line: chunk.end_line,
-            tokens: crate::search::tokenize_code(&chunk.content),
-            term_freq: crate::search::tokenize_code(&chunk.content)
-                .into_iter()
-                .fold(std::collections::HashMap::new(), |mut acc, t| {
-                    *acc.entry(t).or_default() += 1;
-                    acc
-                }),
-        };
+        let mut search_doc = SearchDocument::file_metadata(&chunk.file_path, &chunk.content);
+        search_doc.content.clone_from(&chunk.content);
+        search_doc.id.clone_from(&chunk.id);
+        search_doc.doc_type = doc_type;
+        search_doc.start_line = chunk.start_line;
+        search_doc.end_line = chunk.end_line;
 
         self.bm25_index.inner.write().add_document(search_doc);
 
@@ -313,6 +324,12 @@ impl HybridSearchEngine {
             chunk.start_line,
             chunk.end_line,
         );
+    }
+
+    #[cfg(feature = "native")]
+    pub(crate) fn remove_chunk(&self, id: &str) {
+        self.bm25_index.remove_file(id);
+        self.tfidf_engine.remove_document(id);
     }
 
     /// Clear all indices

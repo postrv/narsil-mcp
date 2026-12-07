@@ -37,6 +37,20 @@ if [ -f "npm/package.json" ]; then
     done
 fi
 
+# The release candidate owns Cargo.lock and the npm package. Homebrew, Scoop
+# and AUR update independently after publication.
+LOCK_VERSION=$(awk '/^name = "narsil-mcp"$/{getline; gsub(/"/,"",$3); print $3; exit}' Cargo.lock)
+if [ "$CARGO_VERSION" != "$LOCK_VERSION" ]; then
+    echo "Cargo.lock version $LOCK_VERSION differs from $CARGO_VERSION" >&2
+    exit 1
+fi
+
+case "${1:-}" in
+    --candidate) echo "Candidate manifests agree on $CARGO_VERSION"; exit 0 ;;
+    "") ;;
+    *) echo "Usage: $0 [--candidate]" >&2; exit 2 ;;
+esac
+
 # Check AUR PKGBUILD files
 for aur_dir in ../aur-narsil-mcp ../aur-narsil-mcp-bin; do
     if [ -f "$aur_dir/PKGBUILD" ]; then

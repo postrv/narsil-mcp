@@ -1,5 +1,5 @@
 import { Outlet, Link, useParams, useNavigate } from 'react-router-dom';
-import { useExploration } from '../contexts/ExplorationContext';
+import { useExploration } from '../contexts/useExploration';
 import { Breadcrumbs } from './Breadcrumbs';
 import { FileTree } from './FileTree';
 import { useHealth, useRepos } from '../hooks/useCodeIntel';

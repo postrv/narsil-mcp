@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
 import type { ReactNode } from 'react';
-import { ExplorationProvider, useExploration } from './ExplorationContext';
+import { useExploration } from './useExploration';
+import { ExplorationProvider } from './ExplorationContext';
 
 function wrapper({ children }: { children: ReactNode }) {
   return <ExplorationProvider>{children}</ExplorationProvider>;

@@ -1,189 +1,75 @@
-//! Benchmarks for indexing performance.
+//! Benchmark the same indexing and refresh paths used by the native server.
 
-#![allow(dead_code)]
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use narsil_mcp::index::{CodeIntelEngine, EngineOptions};
+use narsil_mcp::persist::{ChangeType, FileChange};
+use std::{fs, path::Path};
+use tempfile::tempdir;
+use tokio::runtime::Runtime;
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use tempfile::TempDir;
-
-/// Benchmark indexing a repository with varying sizes
-fn bench_index_repository(c: &mut Criterion) {
-    let mut group = c.benchmark_group("index_repository");
-
-    for num_files in [10, 50, 100, 500].iter() {
-        let temp_dir = create_test_repo(*num_files);
-
-        group.throughput(Throughput::Elements(*num_files as u64));
-        group.bench_with_input(BenchmarkId::new("files", num_files), &temp_dir, |b, dir| {
-            b.iter(|| index_repository(black_box(dir.path())));
-        });
-    }
-
-    group.finish();
-}
-
-/// Benchmark symbol extraction
-fn bench_symbol_extraction(c: &mut Criterion) {
-    let temp_dir = create_test_repo(100);
-
-    c.bench_function("extract_symbols_100_files", |b| {
-        b.iter(|| extract_all_symbols(black_box(temp_dir.path())));
-    });
-}
-
-/// Benchmark incremental indexing (single file change)
-fn bench_incremental_index(c: &mut Criterion) {
-    let temp_dir = create_test_repo(100);
-
-    // Initial index
-    let _index = index_repository(temp_dir.path());
-
-    c.bench_function("incremental_single_file", |b| {
-        b.iter(|| {
-            // Simulate modifying one file
-            let file_path = temp_dir.path().join("src/module_50.rs");
-            let new_content = generate_rust_module(50, true); // Modified version
-            std::fs::write(&file_path, new_content).unwrap();
-
-            reindex_file(black_box(temp_dir.path()), black_box(&file_path))
-        });
-    });
-}
-
-/// Benchmark parallel vs sequential indexing
-fn bench_parallel_indexing(c: &mut Criterion) {
-    let temp_dir = create_test_repo(200);
-
-    let mut group = c.benchmark_group("parallel_indexing");
-
-    group.bench_function("sequential", |b| {
-        b.iter(|| index_repository_sequential(black_box(temp_dir.path())));
-    });
-
-    group.bench_function("parallel", |b| {
-        b.iter(|| index_repository_parallel(black_box(temp_dir.path())));
-    });
-
-    group.finish();
-}
-
-// Helper functions
-
-fn create_test_repo(num_files: usize) -> TempDir {
-    let temp_dir = TempDir::new().unwrap();
-    let src_dir = temp_dir.path().join("src");
-    std::fs::create_dir_all(&src_dir).unwrap();
-
-    for i in 0..num_files {
-        let content = generate_rust_module(i, false);
-        std::fs::write(src_dir.join(format!("module_{}.rs", i)), content).unwrap();
-    }
-
-    // Create lib.rs with all module imports
-    let mut lib_content = String::new();
-    for i in 0..num_files {
-        lib_content.push_str(&format!("mod module_{};\n", i));
-    }
-    std::fs::write(src_dir.join("lib.rs"), lib_content).unwrap();
-
-    temp_dir
-}
-
-fn generate_rust_module(index: usize, modified: bool) -> String {
-    let suffix = if modified { "_modified" } else { "" };
-    format!(
-        r#"//! Module {index}{suffix}
-
-pub fn function_{index}_a(x: i32) -> i32 {{
-    x + {index}
-}}
-
-pub fn function_{index}_b(x: i32) -> i32 {{
-    function_{index}_a(x) * 2
-}}
-
-pub struct Struct{index} {{
-    pub field_a: i32,
-    pub field_b: String,
-}}
-
-impl Struct{index} {{
-    pub fn new() -> Self {{
-        Self {{
-            field_a: {index},
-            field_b: String::from("module_{index}"),
-        }}
-    }}
-
-    pub fn process(&self) -> i32 {{
-        function_{index}_a(self.field_a)
-    }}
-}}
-
-pub enum Enum{index} {{
-    VariantA,
-    VariantB(i32),
-    VariantC {{ x: i32, y: i32 }},
-}}
-
-pub trait Trait{index} {{
-    fn method_a(&self) -> i32;
-    fn method_b(&self) -> String;
-}}
-
-impl Trait{index} for Struct{index} {{
-    fn method_a(&self) -> i32 {{
-        self.field_a
-    }}
-
-    fn method_b(&self) -> String {{
-        self.field_b.clone()
-    }}
-}}
-"#
+async fn open(repo: &Path, cache: &Path, persist: bool) -> CodeIntelEngine {
+    let engine = CodeIntelEngine::with_options(
+        cache.to_owned(),
+        vec![repo.to_owned()],
+        EngineOptions {
+            persist_enabled: persist,
+            ..Default::default()
+        },
     )
+    .await
+    .unwrap();
+    engine.complete_initialization().await.unwrap();
+    engine
 }
 
-// Stub functions - would be replaced with actual implementation
-
-fn index_repository(path: &std::path::Path) -> usize {
-    // Placeholder - would use CodeIntelEngine
-    walkdir::WalkDir::new(path)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().is_some_and(|ext| ext == "rs"))
-        .count()
+fn indexing(c: &mut Criterion) {
+    let runtime = Runtime::new().unwrap();
+    let mut group = c.benchmark_group("indexing");
+    for count in [10, 100, 500] {
+        let workspace = tempdir().unwrap();
+        let repo = workspace.path().join("project");
+        fs::create_dir(&repo).unwrap();
+        for number in 0..count {
+            fs::write(
+                repo.join(format!("module_{number}.rs")),
+                format!("pub fn marker_{number}() -> usize {{ {number} }}"),
+            )
+            .unwrap();
+        }
+        let cache = workspace.path().join("cache");
+        group.throughput(Throughput::Elements(count));
+        group.bench_function(BenchmarkId::new("cold", count), |b| {
+            b.iter(|| runtime.block_on(open(&repo, &cache, false)));
+        });
+        let engine = runtime.block_on(open(&repo, &cache, true));
+        group.bench_function(BenchmarkId::new("persisted_restart", count), |b| {
+            b.iter(|| runtime.block_on(open(&repo, &cache, true)));
+        });
+        group.bench_function(BenchmarkId::new("unchanged_refresh", count), |b| {
+            b.iter(|| runtime.block_on(engine.reindex(Some("project"))).unwrap());
+        });
+        let edit = FileChange {
+            path: repo.join("module_0.rs"),
+            change_type: ChangeType::Modified,
+        };
+        let mut revision = 0;
+        group.throughput(Throughput::Elements(1));
+        group.bench_function(BenchmarkId::new("single_file_edit", count), |b| {
+            b.iter(|| {
+                revision += 1;
+                fs::write(
+                    &edit.path,
+                    format!("pub fn marker_0() -> usize {{ {revision} }}"),
+                )
+                .unwrap();
+                runtime
+                    .block_on(engine.process_file_changes(std::slice::from_ref(&edit)))
+                    .unwrap()
+            });
+        });
+    }
+    group.finish();
 }
 
-fn index_repository_sequential(path: &std::path::Path) -> usize {
-    index_repository(path)
-}
-
-fn index_repository_parallel(path: &std::path::Path) -> usize {
-    index_repository(path)
-}
-
-fn extract_all_symbols(path: &std::path::Path) -> usize {
-    // Placeholder
-    walkdir::WalkDir::new(path)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().is_some_and(|ext| ext == "rs"))
-        .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default())
-        .map(|content| content.matches("fn ").count() + content.matches("struct ").count())
-        .sum()
-}
-
-fn reindex_file(_repo_path: &std::path::Path, file_path: &std::path::Path) -> usize {
-    // Placeholder - would trigger incremental index
-    let content = std::fs::read_to_string(file_path).unwrap_or_default();
-    content.matches("fn ").count()
-}
-
-criterion_group!(
-    benches,
-    bench_index_repository,
-    bench_symbol_extraction,
-    bench_incremental_index,
-    bench_parallel_indexing,
-);
+criterion_group!(benches, indexing);
 criterion_main!(benches);

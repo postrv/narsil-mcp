@@ -200,6 +200,14 @@ impl ToolRegistry {
         engine: &CodeIntelEngine,
         args: Value,
     ) -> Result<String> {
+        // Keep each query and its cache writes in one published generation.
+        // Reindex enters the writer path itself.
+        let _generation = match name {
+            "reindex" | "get_metrics" | "discover_repos" | "validate_repo" | "add_remote_repo"
+            | "list_remote_files" | "get_remote_file" | "check_dependencies"
+            | "find_upgrade_path" => Vec::new(),
+            _ => engine.read_generations(args.get_str("repo")).await,
+        };
         self.handlers
             .get(name)
             .ok_or_else(|| anyhow::anyhow!("Unknown tool: {}", name))?

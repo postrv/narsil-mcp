@@ -1,9 +1,7 @@
-import { useRef, useEffect, useCallback, useState } from 'react';
+import { useRef, useEffect, useCallback } from 'react';
 import cytoscape from 'cytoscape';
 import type { Core, NodeSingular, EventObject } from 'cytoscape';
-// @ts-ignore - no type definitions available
 import dagre from 'cytoscape-dagre';
-// @ts-ignore - no type definitions available
 import coseBilkent from 'cytoscape-cose-bilkent';
 import type { CodeGraph, GraphNode } from '../types/graph';
 import { graphToCytoscape } from '../types/graph';
@@ -363,7 +361,6 @@ export function GraphCanvas({
 }: GraphCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const cyRef = useRef<Core | null>(null);
-  const [isReady, setIsReady] = useState(false);
 
   // Initialize Cytoscape - only once when container is available
   useEffect(() => {
@@ -376,18 +373,16 @@ export function GraphCanvas({
       maxZoom: 3,
       wheelSensitivity: 0.3,
     });
-    setIsReady(true);
 
     return () => {
       cyRef.current?.destroy();
       cyRef.current = null;
-      setIsReady(false);
     };
   }, []);
 
   // Update graph data - only when cytoscape is ready AND we have graph data
   useEffect(() => {
-    if (!isReady || !cyRef.current || !graph) return;
+    if (!cyRef.current || !graph) return;
 
     const cy = cyRef.current;
 
@@ -453,7 +448,7 @@ export function GraphCanvas({
     }, 150);
 
     return () => clearTimeout(fitTimeout);
-  }, [isReady, graph, layout]);
+  }, [graph, layout]);
 
   // Handle node selection
   const handleSelect = useCallback(
@@ -504,7 +499,7 @@ export function GraphCanvas({
 
   // Set up event handlers - only when cytoscape is ready
   useEffect(() => {
-    if (!isReady || !cyRef.current) return;
+    if (!cyRef.current) return;
 
     const cy = cyRef.current;
     cy.on('select', 'node', handleSelect);
@@ -516,7 +511,7 @@ export function GraphCanvas({
       cy.off('unselect', 'node', handleUnselect);
       cy.off('dbltap', 'node', handleDoubleClick);
     };
-  }, [isReady, handleSelect, handleUnselect, handleDoubleClick]);
+  }, [handleSelect, handleUnselect, handleDoubleClick]);
 
   return (
     <div

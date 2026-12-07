@@ -2,7 +2,10 @@
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser as ClapParser, Subcommand};
-use narsil_mcp::{config, http_server, index, lsp, mcp, neural, persist, repo, streaming};
+use narsil_mcp::{config, index, lsp, neural, persist, repo, streaming};
+mod shared_owner;
+use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::{info, warn, Level};
@@ -56,7 +59,7 @@ struct ServerArgs {
     #[arg(short, long, env = "NARSIL_VERBOSE")]
     verbose: bool,
 
-    /// Re-index all repositories on startup
+    /// Verify all files on startup and rebuild changed index entries
     #[arg(long, env = "NARSIL_REINDEX")]
     reindex: bool,
 
@@ -108,7 +111,7 @@ struct ServerArgs {
     #[arg(long, env = "NARSIL_NEURAL_DIMENSION")]
     neural_dimension: Option<usize>,
 
-    /// Enable HTTP server for visualization frontend
+    /// Serve the visualization on loopback. Set NARSIL_HTTP_TOKEN for bearer-authenticated tool access.
     #[arg(long, env = "NARSIL_HTTP")]
     http: bool,
 
@@ -135,15 +138,50 @@ struct ServerArgs {
     #[arg(long, env = "NARSIL_GRAPH")]
     graph: bool,
 
-    /// Path for knowledge graph storage (default: <index_path>/graph).
+    /// Path for knowledge graph storage (default: one directory per project under <project-cache>/graphs/).
     /// Only used when --graph is enabled and the graph feature is compiled in.
     #[arg(long, env = "NARSIL_GRAPH_PATH")]
     graph_path: Option<PathBuf>,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let args = Args::parse();
+fn main() -> Result<()> {
+    let owner = std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == shared_owner::OWNER_ARG);
+    let mut runtime = if owner {
+        tokio::runtime::Builder::new_multi_thread()
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+    };
+    let runtime = runtime.enable_all().build()?;
+    let mut lease = None;
+    let result = runtime.block_on(run(owner, &mut lease));
+    if owner {
+        // Keep the leases while synchronous indexing work drains during shutdown.
+        drop(runtime);
+        drop(lease);
+        if let Err(error) = &result {
+            // The launching proxy reads this pipe before forwarding its stdio.
+            let _ = writeln!(std::io::stdout().lock(), "ERROR: {error:#}");
+        }
+    } else {
+        // Closing the owner socket must end a proxy even when Tokio's blocking
+        // stdin thread is waiting on an editor that has kept its pipe open.
+        runtime.shutdown_background();
+    }
+    result
+}
+
+async fn run(owner: bool, owner_lease: &mut Option<shared_owner::Lease>) -> Result<()> {
+    let args = if owner {
+        Args::parse_from(
+            std::env::args_os()
+                .take(1)
+                .chain(std::env::args_os().skip(2)),
+        )
+    } else {
+        Args::parse()
+    };
 
     // Handle subcommands (config, tools)
     if let Some(command) = args.command {
@@ -177,6 +215,28 @@ async fn main() -> Result<()> {
     // discovery. Auto-falls back to cwd when nothing is specified.
     let repos = resolve_repo_paths(server_args.repos.clone(), server_args.discover.clone())?;
 
+    let registry = shared_owner::Registry::new(&repos)?;
+    let settings = shared_owner::settings_key(&server_args);
+    if !owner {
+        let loader = config::ConfigLoader::new();
+        let mut session_config = loader.load().unwrap_or_else(|error| {
+            warn!("Failed to load tool configuration: {error}. Using defaults.");
+            loader.default_config
+        });
+        if let Some(preset) = server_args.preset.clone() {
+            session_config.preset = Some(preset);
+        }
+        return registry
+            .proxy(&settings, session_config, &server_args)
+            .await;
+    }
+    // Secure every requested project before constructing any expensive engine state.
+    let lease = owner_lease.insert(registry.claim(&settings).await?);
+    let initial_http = if server_args.http {
+        Some(narsil_mcp::http_server::HttpServer::bind_local(server_args.http_port).await?)
+    } else {
+        None
+    };
     info!("Repos to index: {:?}", repos);
 
     // Check if --graph flag is used but feature isn't compiled
@@ -273,68 +333,64 @@ async fn main() -> Result<()> {
 
     // NOTE: Engine creation is now fast and returns immediately.
     // Indexing happens in background to allow quick MCP server startup.
+    let mut storage = HashMap::new();
+    let mut index_path = expand_tilde(&server_args.index_path)?;
+    #[cfg(feature = "graph")]
+    let needs_cache_route =
+        server_args.persist || (options.graph_enabled && options.graph_path.is_none());
+    #[cfg(not(feature = "graph"))]
+    let needs_cache_route = server_args.persist;
+    if needs_cache_route {
+        storage = registry.cache_directories(&index_path)?;
+        if let Some(dir) = repos.iter().min().and_then(|root| storage.get(root)) {
+            index_path = dir.clone();
+        }
+    }
     let mut engine =
-        index::CodeIntelEngine::with_options(server_args.index_path, repos, options).await?;
+        index::CodeIntelEngine::with_options_and_directories(index_path, repos, options, storage)
+            .await?;
 
     // Initialize remote repository support if enabled
     if server_args.remote {
-        match engine.init_remote_manager() {
-            Ok(()) => info!("Remote repository support enabled"),
-            Err(e) => warn!("Failed to initialize remote repository support: {}", e),
-        }
+        engine
+            .init_remote_manager()
+            .context("Initializing remote repository support")?;
+        info!("Remote repository support enabled");
     }
 
     let engine = Arc::new(engine);
 
-    // Start background initialization task (indexing repos, git init)
+    // Subscribe before walking the tree, so changes during startup are replayed.
+    let watch = server_args
+        .watch
+        .then(|| persist::try_spawn_watch_mode(Arc::clone(&engine)))
+        .transpose()?;
     let init_engine = Arc::clone(&engine);
-    let reindex_flag = server_args.reindex;
     tokio::spawn(async move {
-        if reindex_flag {
-            info!("Re-indexing all repositories...");
-            if let Err(e) = init_engine.reindex_all().await {
-                warn!("Error during re-indexing: {}", e);
+        let mut delay = std::time::Duration::from_secs(1);
+        loop {
+            let runtime = tokio::runtime::Handle::current();
+            let engine = Arc::clone(&init_engine);
+            match tokio::task::spawn_blocking(move || {
+                runtime.block_on(engine.complete_initialization())
+            })
+            .await
+            {
+                Ok(Ok(())) => break,
+                Ok(Err(error)) => warn!("Initialization failed; retrying in {delay:?}: {error:#}"),
+                Err(error) => {
+                    warn!("Initialization task failed: {error}");
+                    break;
+                }
             }
-        } else {
-            // Complete deferred initialization
-            if let Err(e) = init_engine.complete_initialization().await {
-                warn!("Error during background initialization: {}", e);
-            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(std::time::Duration::from_secs(60));
         }
     });
 
-    // Start watch mode in background if enabled.
-    //
-    // The returned `Sender` MUST live until `main` returns — dropping it
-    // immediately makes the watcher loop see `Closed` on its first poll and
-    // exit milliseconds after spawn (issue #26). Binding the value to
-    // `_watch_shutdown_tx` here keeps it alive for the rest of `main`; the
-    // tokio runtime tears the detached task down when `main` returns.
-    let _watch_shutdown_tx = if server_args.watch {
-        Some(persist::spawn_watch_mode(Arc::clone(&engine)))
-    } else {
-        None
-    };
-
-    // Start HTTP server in background if enabled (for visualization frontend)
-    // The MCP server still runs on stdio for editor communication
-    if server_args.http {
-        info!("Starting HTTP server on port {}", server_args.http_port);
-        let http_engine = Arc::clone(&engine);
-        let http_port = server_args.http_port;
-        tokio::spawn(async move {
-            let http_server = http_server::HttpServer::new(http_engine, http_port);
-            if let Err(e) = http_server.run().await {
-                warn!("HTTP server error: {}", e);
-            }
-        });
-    }
-
-    // Always start the MCP server on stdio (for editor communication)
-    let server = mcp::McpServer::from_arc(engine, server_args.preset);
-    server.run().await?;
-
-    Ok(())
+    let sessions = lease.serve(Arc::clone(&engine), watch, initial_http).await;
+    engine.shutdown_language_servers().await?;
+    sessions
 }
 
 /// Apply a named repository profile from the loaded configuration.
@@ -400,8 +456,7 @@ fn apply_bool_default(target: &mut bool, profile_value: Option<bool>) {
 /// 1. Start with `cli_repos` (populated from `--repos` or `NARSIL_REPOS`).
 /// 2. If `discover` is set, walk that directory and append discovered repos.
 /// 3. Expand `~`, relative paths, and symlinks into canonical absolute paths.
-/// 4. If the list is still empty, default to `[cwd]` so a bare invocation
-///    indexes the project the user is sitting in (issue #22).
+/// 4. For a bare invocation, select the enclosing Git worktree, falling back to cwd.
 /// 5. Drop paths that do not exist on disk, logging each at WARN. If all
 ///    explicit paths were invalid, return a clear error.
 fn resolve_repo_paths(cli_repos: Vec<PathBuf>, discover: Option<PathBuf>) -> Result<Vec<PathBuf>> {
@@ -417,17 +472,18 @@ fn resolve_repo_paths(cli_repos: Vec<PathBuf>, discover: Option<PathBuf>) -> Res
         repos.extend(discovered);
     }
 
-    // Fall back to the current working directory when no repos are specified
-    // anywhere — bare `narsil-mcp` should "just work" inside a project.
+    // A bare invocation from a subdirectory attaches to the enclosing checkout.
     if repos.is_empty() {
         let cwd = std::env::current_dir().context(
             "--repos was not specified and the current working directory is unavailable",
         )?;
-        info!(
-            "No --repos / NARSIL_REPOS / --discover specified; defaulting to cwd: {:?}",
-            cwd
-        );
-        repos.push(cwd);
+        let root = if had_explicit_input {
+            &cwd
+        } else {
+            default_project_root(&cwd)
+        };
+        info!("Using the current project at {}", root.display());
+        repos.push(root.to_owned());
     }
 
     let mut validated = Vec::new();
@@ -452,6 +508,12 @@ fn resolve_repo_paths(cli_repos: Vec<PathBuf>, discover: Option<PathBuf>) -> Res
     Ok(validated)
 }
 
+fn default_project_root(cwd: &Path) -> &Path {
+    cwd.ancestors()
+        .find(|ancestor| ancestor.join(".git").exists())
+        .unwrap_or(cwd)
+}
+
 fn normalize_existing_path(path: &Path) -> Result<PathBuf> {
     let expanded = expand_tilde(path)?;
     let absolute = if expanded.is_absolute() {
@@ -460,25 +522,8 @@ fn normalize_existing_path(path: &Path) -> Result<PathBuf> {
         std::env::current_dir()?.join(expanded)
     };
 
-    let canonical = absolute
-        .canonicalize()
-        .with_context(|| format!("Path does not exist: {}", path.display()))?;
-    Ok(normalize_canonical_path(canonical))
-}
-
-fn normalize_canonical_path(path: PathBuf) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let path_str = path.to_string_lossy();
-        if let Some(rest) = path_str.strip_prefix("\\\\?\\UNC\\") {
-            return PathBuf::from(format!("\\\\{rest}"));
-        }
-        if let Some(rest) = path_str.strip_prefix("\\\\?\\") {
-            return PathBuf::from(rest);
-        }
-    }
-
-    path
+    persist::canonicalize_repository(&absolute)
+        .with_context(|| format!("Path does not exist: {}", path.display()))
 }
 
 fn expand_tilde(path: &Path) -> Result<PathBuf> {
@@ -636,6 +681,22 @@ mod tests {
         let resolved = resolve_repo_paths(vec![], None).unwrap();
         let cwd = std::env::current_dir().unwrap();
         assert_eq!(resolved, vec![cwd]);
+    }
+
+    #[test]
+    fn bare_default_chooses_nearest_worktree_but_explicit_subdirectories_keep_their_scope() {
+        let fixture = tempfile::tempdir().unwrap();
+        let nested = fixture.path().join("worktree");
+        let subdir = nested.join("src");
+        std::fs::create_dir_all(&subdir).unwrap();
+        assert_eq!(default_project_root(&subdir), subdir);
+        std::fs::create_dir(fixture.path().join(".git")).unwrap();
+        std::fs::write(nested.join(".git"), "gitdir: ../metadata").unwrap();
+        assert_eq!(default_project_root(&subdir), nested);
+        assert_eq!(
+            resolve_repo_paths(vec![subdir.clone()], None).unwrap(),
+            vec![normalize_existing_path(&subdir).unwrap()]
+        );
     }
 
     #[test]

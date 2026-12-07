@@ -19,7 +19,11 @@ cargo install narsil-mcp
 
 **npm** (requires Node.js):
 ```bash
+# npm 12 and later
+npm install -g --allow-scripts=narsil-mcp narsil-mcp
+# npm 10 and 11
 npm install -g narsil-mcp
+narsil-mcp --version
 # or
 yarn global add narsil-mcp
 ```
@@ -46,7 +50,7 @@ cargo install narsil-mcp
 
 **npm** (requires Node.js):
 ```bash
-npm install -g narsil-mcp
+npm install -g --allow-scripts=narsil-mcp narsil-mcp
 ```
 
 ## Platform-Specific Instructions
@@ -124,6 +128,7 @@ Optional features can be enabled at build time:
 cargo build --release --features graph
 
 # Build with frontend visualization
+npm --prefix frontend ci && npm --prefix frontend run build
 cargo build --release --features frontend
 
 # Build with neural embeddings (ONNX) - local, no API key required
@@ -151,7 +156,7 @@ If `brew install` fails:
 
 If `cargo install` fails:
 1. Update Rust: `rustup update stable`
-2. Check Rust version: `rustc --version` (requires 1.70+)
+2. Check Rust version: `rustc --version` (the native server requires 1.91.1 or newer)
 3. Clear cargo cache: `cargo clean`
 
 ### Windows Installation Issues
@@ -165,8 +170,8 @@ If install script fails on Windows:
 
 If `npm install -g` fails:
 1. Check Node.js version: `node --version` (requires 16+)
-2. Try with sudo on macOS/Linux: `sudo npm install -g narsil-mcp`
-3. Or install without global: `npm install narsil-mcp` (then use `npx narsil-mcp`)
+2. Approve this package’s native installer on npm 12 or later: `npm install -g --allow-scripts=narsil-mcp narsil-mcp`
+3. For a local npm 12 installation, approve the package with `npm install-scripts approve narsil-mcp` and follow npm’s rebuild instructions.
 4. Check platform support: macOS (Intel/ARM), Linux (x64/ARM64), Windows (x64)
 
 ## Updating

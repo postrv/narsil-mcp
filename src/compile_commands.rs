@@ -70,30 +70,32 @@ impl CompileCommandsScope {
         let entries: Vec<CompileCommandEntry> =
             serde_json::from_str(json).map_err(CompileCommandsError::Json)?;
         let mut scope = Self::default();
+        let mut include_dirs = HashSet::new();
 
         for entry in entries {
             let directory = resolve_dir(&entry.directory, fallback_dir);
             let Some(file) = entry.file.as_deref() else {
                 continue;
             };
-            let tu = resolve_file(&directory, file);
+            let tu = normalize_scope_path(&directory.join(file));
             if let Some(parent) = tu.parent() {
                 scope.tu_dirs.insert(parent.to_path_buf());
             }
             scope.translation_units.insert(tu);
 
             if let Some(command) = entry.command.as_deref() {
-                for include in include_dirs_from_command(command, &directory) {
-                    scope.include_dirs.insert(include);
-                }
+                include_dirs.extend(include_dirs_from_command(command, &directory));
             }
             if let Some(arguments) = entry.arguments.as_ref() {
-                for include in include_dirs_from_args(arguments, &directory) {
-                    scope.include_dirs.insert(include);
-                }
+                include_dirs.extend(include_dirs_from_args(arguments, &directory));
             }
         }
 
+        // A compilation database often repeats the same include paths for every TU.
+        scope.include_dirs = include_dirs
+            .into_iter()
+            .map(|dir| normalize_scope_path(&dir))
+            .collect();
         Ok(scope)
     }
 
@@ -103,34 +105,21 @@ impl CompileCommandsScope {
         if !is_c_family(path) {
             return false;
         }
-        if self.translation_units.iter().any(|tu| tu == path) {
+        let header = is_c_header(path);
+        if self.covers(path, header) {
             return false;
         }
-        // Also match by file name suffix when canonicalization differs.
-        if let Some(name) = path.file_name() {
-            if self
-                .translation_units
-                .iter()
-                .any(|tu| tu.file_name() == Some(name) && path_ends_with(path, tu))
-            {
-                return false;
-            }
-        }
-        if is_c_header(path) {
-            return !self.header_is_in_scope(path);
-        }
-        true
+        !self.covers(&normalize_scope_path(path), header)
     }
 
-    fn header_is_in_scope(&self, path: &Path) -> bool {
-        if let Some(parent) = path.parent() {
-            if self.tu_dirs.contains(parent) {
-                return true;
-            }
-        }
-        self.include_dirs
-            .iter()
-            .any(|dir| path.starts_with(dir) || path_is_under(path, dir))
+    fn covers(&self, path: &Path, header: bool) -> bool {
+        self.translation_units.contains(path)
+            || (header
+                && path
+                    .ancestors()
+                    .skip(1)
+                    .any(|dir| self.include_dirs.contains(dir)))
+            || (header && path.parent().is_some_and(|dir| self.tu_dirs.contains(dir)))
     }
 }
 
@@ -194,13 +183,21 @@ fn resolve_dir(directory: &Option<String>, fallback: &Path) -> PathBuf {
     }
 }
 
-fn resolve_file(directory: &Path, file: &str) -> PathBuf {
-    let path = PathBuf::from(file);
-    if path.is_absolute() {
-        path
-    } else {
-        directory.join(path)
+/// A generated TU or include directory may not exist yet. Resolve symlinks in its
+/// deepest existing ancestor so creation does not change its allowlist identity.
+fn normalize_scope_path(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    for ancestor in absolute.ancestors() {
+        if let Ok(base) = ancestor.canonicalize() {
+            if ancestor == absolute {
+                return base;
+            }
+            if let Ok(suffix) = absolute.strip_prefix(ancestor) {
+                return base.join(suffix);
+            }
+        }
     }
+    absolute
 }
 
 /// True when the path is C or C++ source or header.
@@ -219,23 +216,6 @@ fn is_c_header(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| C_HEADER_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
-}
-
-fn path_ends_with(path: &Path, suffix: &Path) -> bool {
-    let path_comps: Vec<_> = path.components().collect();
-    let suffix_comps: Vec<_> = suffix.components().collect();
-    if suffix_comps.len() > path_comps.len() {
-        return false;
-    }
-    path_comps
-        .iter()
-        .rev()
-        .zip(suffix_comps.iter().rev())
-        .all(|(a, b)| a == b)
-}
-
-fn path_is_under(path: &Path, dir: &Path) -> bool {
-    path.starts_with(dir)
 }
 
 fn include_dirs_from_command(command: &str, directory: &Path) -> Vec<PathBuf> {
@@ -312,13 +292,13 @@ mod tests {
         let scope = CompileCommandsScope::parse(json, Path::new("/linux")).unwrap();
         assert!(scope
             .translation_units
-            .contains(&PathBuf::from("/linux/fs/namei.c")));
+            .contains(&normalize_scope_path(Path::new("/linux/fs/namei.c"))));
         assert!(scope
             .include_dirs
-            .contains(&PathBuf::from("/linux/include")));
+            .contains(&normalize_scope_path(Path::new("/linux/include"))));
         assert!(scope
             .include_dirs
-            .contains(&PathBuf::from("/linux/arch/x86/include")));
+            .contains(&normalize_scope_path(Path::new("/linux/arch/x86/include"))));
         assert!(scope.should_skip_c_file(Path::new("/linux/drivers/unused.c")));
         assert!(!scope.should_skip_c_file(Path::new("/linux/fs/namei.c")));
         assert!(!scope.should_skip_c_file(Path::new("/linux/include/linux/fs.h")));
@@ -339,6 +319,30 @@ mod tests {
         assert!(!scope.should_skip_c_file(Path::new("/proj/src/a.c")));
         assert!(!scope.should_skip_c_file(Path::new("/proj/include/a.h")));
         assert!(scope.should_skip_c_file(Path::new("/proj/src/b.c")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_build_paths_match_only_their_own_sources_and_headers() {
+        let workspace = tempdir().unwrap();
+        let real = workspace.path().canonicalize().unwrap();
+        let alias = real.join("build-alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let db = serde_json::json!([{
+            "directory": alias,
+            "file": "src/unit.c",
+            "arguments": ["cc", "-Iinclude", "-c", "src/unit.c"],
+        }]);
+        // A compilation database may name generated sources before they exist.
+        let scope = CompileCommandsScope::parse(&db.to_string(), &real).unwrap();
+        fs::create_dir_all(real.join("src")).unwrap();
+        fs::create_dir_all(real.join("include")).unwrap();
+        fs::write(real.join("src/unit.c"), "").unwrap();
+        fs::write(real.join("include/api.h"), "").unwrap();
+        assert!(!scope.should_skip_c_file(&real.join("src/unit.c")));
+        assert!(!scope.should_skip_c_file(&alias.join("include/api.h")));
+        assert!(!scope.should_skip_c_file(&real.join("src/sibling.h")));
+        assert!(scope.should_skip_c_file(&real.join("unrelated/unit.c")));
     }
 
     #[test]

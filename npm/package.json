@@ -1,6 +1,6 @@
 {
   "name": "narsil-mcp",
-  "version": "1.7.2",
+  "version": "1.8.0",
   "description": "A blazingly fast MCP server for code intelligence - multi-language parsing, semantic search, call graphs, security scanning",
   "keywords": [
     "mcp",
@@ -29,7 +29,8 @@
   },
   "scripts": {
     "postinstall": "node install.js",
-    "test": "node ../scripts/test-npm-package.mjs"
+    "test": "node ../scripts/test-npm-package.mjs",
+    "test:installed": "python ../scripts/test-installed-npm.py"
   },
   "files": [
     "install.js",

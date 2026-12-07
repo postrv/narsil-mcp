@@ -39,6 +39,36 @@ pub struct SearchDocument {
     pub term_freq: HashMap<String, usize>,
 }
 
+impl SearchDocument {
+    /// Tokenize a source file and calculate its term frequencies once.
+    #[must_use]
+    pub fn for_file(file_path: &str, content: &str) -> Self {
+        let tokens = tokenize_code(content);
+        let mut document = Self::from_file_tokens(file_path, content, &tokens);
+        document.content = content.to_owned();
+        document.tokens = tokens;
+        document
+    }
+
+    /// Posting data written to the snapshot. The verified source supplies the text on load.
+    pub(crate) fn file_metadata(file_path: &str, content: &str) -> Self {
+        Self::from_file_tokens(file_path, content, &tokenize_code(content))
+    }
+
+    fn from_file_tokens(file_path: &str, content: &str, tokens: &[String]) -> Self {
+        Self {
+            id: file_path.to_owned(),
+            file_path: file_path.to_owned(),
+            content: String::new(),
+            doc_type: DocType::File,
+            start_line: 1,
+            end_line: content.lines().count(),
+            tokens: Vec::new(),
+            term_freq: count_terms(tokens),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum DocType {
     File,
@@ -76,13 +106,12 @@ impl Default for BM25Params {
 /// Code-aware search index using BM25
 pub struct SearchIndex {
     /// All documents
-    documents: Vec<SearchDocument>,
+    documents: HashMap<usize, (SearchDocument, usize)>,
+    document_ids: HashMap<String, usize>,
+    next_id: usize,
+    total_len: usize,
     /// Inverted index: term -> document indices
-    inverted_index: HashMap<String, Vec<usize>>,
-    /// Document frequency per term
-    doc_freq: HashMap<String, usize>,
-    /// Average document length
-    avg_doc_len: f64,
+    inverted_index: HashMap<String, HashSet<usize>>,
     /// BM25 parameters
     params: BM25Params,
     /// Code-specific synonyms
@@ -98,10 +127,11 @@ impl Default for SearchIndex {
 impl SearchIndex {
     pub fn new() -> Self {
         Self {
-            documents: Vec::new(),
+            documents: HashMap::new(),
+            document_ids: HashMap::new(),
+            next_id: 0,
+            total_len: 0,
             inverted_index: HashMap::new(),
-            doc_freq: HashMap::new(),
-            avg_doc_len: 0.0,
             params: BM25Params::default(),
             synonyms: Self::build_code_synonyms(),
         }
@@ -161,44 +191,48 @@ impl SearchIndex {
 
     /// Add a document to the index
     pub fn add_document(&mut self, doc: SearchDocument) {
-        let doc_idx = self.documents.len();
-
-        // Update inverted index
-        for token in &doc.tokens {
+        self.remove_document(&doc.id);
+        let index = self.next_id;
+        self.next_id += 1;
+        let length = doc.term_freq.values().sum::<usize>();
+        self.total_len += length;
+        for term in doc.term_freq.keys() {
             self.inverted_index
-                .entry(token.clone())
+                .entry(term.clone())
                 .or_default()
-                .push(doc_idx);
+                .insert(index);
         }
+        self.document_ids.insert(doc.id.clone(), index);
+        self.documents.insert(index, (doc, length));
+    }
 
-        // Update document frequencies
-        let unique_tokens: HashSet<_> = doc.tokens.iter().collect();
-        for token in unique_tokens {
-            *self.doc_freq.entry(token.clone()).or_default() += 1;
+    fn remove_document(&mut self, id: &str) {
+        let Some(index) = self.document_ids.remove(id) else {
+            return;
+        };
+        let Some((old, length)) = self.documents.remove(&index) else {
+            return;
+        };
+        self.total_len -= length;
+        for term in old.term_freq.keys() {
+            if let std::collections::hash_map::Entry::Occupied(mut entry) =
+                self.inverted_index.entry(term.clone())
+            {
+                entry.get_mut().remove(&index);
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
+            }
         }
+    }
 
-        self.documents.push(doc);
-
-        // Recalculate average document length
-        let total_len: usize = self.documents.iter().map(|d| d.tokens.len()).sum();
-        self.avg_doc_len = total_len as f64 / self.documents.len() as f64;
+    fn avg_doc_len(&self) -> f64 {
+        self.total_len as f64 / self.documents.len().max(1) as f64
     }
 
     /// Index content from a file
     pub fn index_file(&mut self, file_path: &str, content: &str) {
-        let tokens = tokenize_code(content);
-        let term_freq = count_terms(&tokens);
-
-        self.add_document(SearchDocument {
-            id: file_path.to_string(),
-            file_path: file_path.to_string(),
-            content: content.to_string(),
-            doc_type: DocType::File,
-            start_line: 1,
-            end_line: content.lines().count(),
-            tokens,
-            term_freq,
-        });
+        self.add_document(SearchDocument::for_file(file_path, content));
     }
 
     /// Index a symbol (function, class, etc.)
@@ -228,6 +262,15 @@ impl SearchIndex {
 
     /// Search the index with BM25 ranking
     pub fn search(&self, query: &str, max_results: usize) -> Vec<SearchResult> {
+        self.search_matching(query, max_results, |_| true)
+    }
+
+    pub(crate) fn search_matching(
+        &self,
+        query: &str,
+        max_results: usize,
+        include: impl Fn(&str) -> bool,
+    ) -> Vec<SearchResult> {
         // Validate query pattern to prevent ReDoS attacks
         if let Err(e) = validate_regex_pattern(query) {
             eprintln!("Invalid search pattern: {}", e);
@@ -246,9 +289,9 @@ impl SearchIndex {
                 let idf = self.compute_idf(token);
 
                 for &doc_idx in doc_indices {
-                    let doc = &self.documents[doc_idx];
+                    let (doc, length) = &self.documents[&doc_idx];
                     let tf = doc.term_freq.get(token).copied().unwrap_or(0) as f64;
-                    let doc_len = doc.tokens.len() as f64;
+                    let doc_len = *length as f64;
 
                     let bm25_score = self.bm25_score(tf, doc_len, idf);
 
@@ -263,7 +306,7 @@ impl SearchIndex {
 
         // Boost exact name matches
         for (doc_idx, (score, _)) in &mut scores {
-            let doc = &self.documents[*doc_idx];
+            let (doc, _) = &self.documents[doc_idx];
             if doc.id.to_lowercase().contains(&query.to_lowercase()) {
                 *score *= 2.0;
             }
@@ -276,12 +319,13 @@ impl SearchIndex {
                 .partial_cmp(&a.1 .0)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
+        results.retain(|(index, _)| include(&self.documents[index].0.file_path));
         results.truncate(max_results);
 
         results
             .into_iter()
             .map(|(doc_idx, (score, matched_terms))| {
-                let doc = self.documents[doc_idx].clone();
+                let doc = self.documents[&doc_idx].0.clone();
                 let snippet = self.generate_snippet(&doc, &matched_terms);
 
                 SearchResult {
@@ -297,7 +341,7 @@ impl SearchIndex {
     /// Compute IDF (Inverse Document Frequency)
     fn compute_idf(&self, term: &str) -> f64 {
         let n = self.documents.len() as f64;
-        let df = self.doc_freq.get(term).copied().unwrap_or(0) as f64;
+        let df = self.inverted_index.get(term).map_or(0, HashSet::len) as f64;
 
         if df == 0.0 {
             0.0
@@ -310,7 +354,7 @@ impl SearchIndex {
     fn bm25_score(&self, tf: f64, doc_len: f64, idf: f64) -> f64 {
         let k1 = self.params.k1;
         let b = self.params.b;
-        let avg_dl = self.avg_doc_len;
+        let avg_dl = self.avg_doc_len();
 
         let numerator = tf * (k1 + 1.0);
         let denominator = tf + k1 * (1.0 - b + b * doc_len / avg_dl);
@@ -363,18 +407,51 @@ impl SearchIndex {
             .join("\n")
     }
 
+    #[cfg(feature = "native")]
+    pub(crate) fn matching_terms(&self, terms: &HashSet<String>) -> HashMap<&str, usize> {
+        let mut counts = HashMap::new();
+        for term in terms {
+            if let Some(postings) = self.inverted_index.get(term) {
+                for index in postings {
+                    *counts
+                        .entry(self.documents[index].0.id.as_str())
+                        .or_default() += 1;
+                }
+            }
+        }
+        counts
+    }
+
+    #[cfg(feature = "native")]
+    pub(crate) fn file_content(&self, path: &str) -> Option<&str> {
+        let index = self.document_ids.get(path)?;
+        self.documents
+            .get(index)
+            .map(|(doc, _)| doc.content.as_str())
+    }
+
+    /// Read each indexed file from the same generation used by BM25.
+    pub fn file_contents(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.documents
+            .values()
+            .filter(|(doc, _)| doc.doc_type == DocType::File)
+            .map(|(doc, _)| (doc.file_path.as_str(), doc.content.as_str()))
+    }
+
     /// Get statistics about the index
     pub fn stats(&self) -> IndexStats {
         let doc_types: HashMap<DocType, usize> =
-            self.documents.iter().fold(HashMap::new(), |mut acc, doc| {
-                *acc.entry(doc.doc_type.clone()).or_default() += 1;
-                acc
-            });
+            self.documents
+                .values()
+                .fold(HashMap::new(), |mut acc, (doc, _)| {
+                    *acc.entry(doc.doc_type.clone()).or_default() += 1;
+                    acc
+                });
 
         IndexStats {
             total_documents: self.documents.len(),
             total_terms: self.inverted_index.len(),
-            avg_doc_length: self.avg_doc_len,
+            avg_doc_length: self.avg_doc_len(),
             doc_types,
         }
     }
@@ -383,13 +460,14 @@ impl SearchIndex {
     pub fn clear(&mut self) {
         self.documents.clear();
         self.inverted_index.clear();
-        self.doc_freq.clear();
-        self.avg_doc_len = 0.0;
+        self.document_ids.clear();
+        self.next_id = 0;
+        self.total_len = 0;
     }
 }
 
 /// Index statistics
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct IndexStats {
     pub total_documents: usize,
     pub total_terms: usize,
@@ -517,6 +595,11 @@ impl ConcurrentSearchIndex {
         self.inner.write().index_file(file_path, content);
     }
 
+    /// Remove the file and its BM25 postings from this repository.
+    pub fn remove_file(&self, file_path: &str) {
+        self.inner.write().remove_document(file_path);
+    }
+
     pub fn search(&self, query: &str, max_results: usize) -> Vec<SearchResult> {
         self.inner.read().search(query, max_results)
     }
@@ -533,6 +616,16 @@ impl ConcurrentSearchIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexing_the_same_path_replaces_its_previous_terms() {
+        let mut index = SearchIndex::new();
+        index.index_file("lib.rs", "orangecoral");
+        index.index_file("lib.rs", "copperbird copperbird");
+        assert_eq!(index.stats().total_documents, 1);
+        assert!(index.search("orangecoral", 2).is_empty());
+        assert_eq!(index.search("copperbird", 2).len(), 1);
+    }
 
     #[test]
     fn test_tokenize_camel_case() {

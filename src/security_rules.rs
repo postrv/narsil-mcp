@@ -32,7 +32,7 @@ use std::collections::HashMap;
 /// assert!(!is_test_file("src/main.rs"));
 /// ```
 pub fn is_test_file(path: &str) -> bool {
-    let path_lower = path.to_lowercase();
+    let path_lower = format!("/{}", path.replace('\\', "/").to_lowercase());
 
     // Directory patterns that indicate test code
     if path_lower.contains("/tests/")
@@ -45,7 +45,6 @@ pub fn is_test_file(path: &str) -> bool {
         || path_lower.contains("/__mocks__/")
         || path_lower.contains("/spec/")
         // Also catch test-fixtures at start of path or after a slash
-        || path_lower.starts_with("test-fixtures/")
         || path_lower.contains("/test-fixtures/")
         // Security test sample directories
         || path_lower.contains("/security/vulnerable")
@@ -55,11 +54,7 @@ pub fn is_test_file(path: &str) -> bool {
     }
 
     // File name patterns
-    let file_name = std::path::Path::new(path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_lowercase();
+    let file_name = path_lower.rsplit('/').next().unwrap_or("");
 
     // Rust test files
     if file_name.ends_with("_test.rs") || file_name.ends_with("_tests.rs") {
@@ -2656,7 +2651,9 @@ token = secrets.token_hex(32)
 
     #[test]
     fn test_is_test_file_directories() {
-        // Test directory patterns (must have slash before directory name)
+        assert!(is_test_file("tests/ordinary.rs"));
+        assert!(is_test_file(r"fixtures\ordinary.py"));
+        assert!(is_test_file(r"src\__tests__\ordinary.ts"));
         assert!(is_test_file("project/tests/integration_tests.rs"));
         assert!(is_test_file("src/test/java/MyTest.java"));
         assert!(is_test_file("src/__tests__/Component.test.js"));

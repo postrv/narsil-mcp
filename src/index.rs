@@ -6,12 +6,12 @@ use anyhow::{anyhow, Context, Result};
 use dashmap::DashMap;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::SystemTime;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use crate::cache::query_cache::{QueryCache, QueryCacheKey, QueryCacheStats, SearchOptions};
 use crate::cache::{AnalysisCache, AnalysisCacheKey, CacheStats};
@@ -25,13 +25,15 @@ use crate::ignore::{IgnoreService, IndexLimits};
 use crate::lsp::{LspConfig, LspManager};
 use crate::metrics::Metrics;
 use crate::neural::{NeuralConfig, NeuralEngine};
-use crate::parser::{LanguageParser, ParsedFile};
-use crate::persist::{IndexStore, PersistedIndex};
+use crate::parser::LanguageParser;
+use crate::persist::{FileMetadata, IndexStore, PersistedIndex};
 use crate::remote::RemoteRepoManager;
-use crate::search::ConcurrentSearchIndex;
+use crate::search::{ConcurrentSearchIndex, SearchDocument};
 use crate::streaming::StreamingConfig;
 use crate::symbols::{Symbol, SymbolKind};
 use crate::type_inference::{TypeError, TypeInferencer};
+
+mod chunks;
 
 /// Metadata about an indexed repository
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,6 +53,12 @@ pub struct RepoMetadata {
     /// True when a compile_commands.json allowlist scoped C/C++.
     #[serde(default)]
     pub compile_commands_scoped: bool,
+    /// Eligible source paths omitted because their bytes could not be decoded as text.
+    #[serde(default)]
+    pub skipped_files: Vec<PathBuf>,
+    /// Diagnostic from the most recent unsuccessful refresh of this project.
+    #[serde(default)]
+    pub last_refresh_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -90,6 +98,13 @@ pub struct SecurityScanOptions<'a> {
     pub offset: Option<usize>,
 }
 
+/// Findings and coverage from one pass over the published project.
+struct ScanReport {
+    output: String,
+    highest: Option<crate::taint::Severity>,
+    complete: bool,
+}
+
 /// Options for configuring the CodeIntelEngine
 #[derive(Debug, Clone)]
 pub struct EngineOptions {
@@ -119,7 +134,7 @@ pub struct EngineOptions {
     /// Enable RDF knowledge graph storage (requires graph feature)
     #[cfg(feature = "graph")]
     pub graph_enabled: bool,
-    /// Path for knowledge graph storage (defaults to index_path/graph if not set)
+    /// Explicit shared graph path. The default uses one database per canonical project.
     #[cfg(feature = "graph")]
     pub graph_path: Option<std::path::PathBuf>,
 }
@@ -145,18 +160,58 @@ impl Default for EngineOptions {
     }
 }
 
+#[derive(Default)]
+struct ProjectIndex {
+    published: tokio::sync::RwLock<()>,
+    generation: AtomicU64,
+    chunks: parking_lot::RwLock<Option<chunks::ProjectChunks>>,
+    state: tokio::sync::Mutex<ProjectState>,
+    /// Identifies the full scan in progress or the last one that started.
+    started_scan: AtomicUsize,
+    /// Last successfully published full scan. Watch batches never advance either ID.
+    completed_scan: AtomicUsize,
+}
+
+#[derive(Default)]
+struct ProjectState {
+    manifest: Option<PersistedIndex>,
+    dirty: bool,
+    pending_neural: HashSet<PathBuf>,
+}
+
+struct IndexScope {
+    files: Vec<PathBuf>,
+    walked: usize,
+    truncated: bool,
+    compile_commands_scoped: bool,
+}
+
+enum FileUpdate {
+    Unchanged,
+    Skipped(PathBuf),
+    Remove(PathBuf),
+    Install {
+        path: PathBuf,
+        content: String,
+        metadata: Box<FileMetadata>,
+        changed: bool,
+    },
+}
+
 /// The main code intelligence engine
 pub struct CodeIntelEngine {
     /// Base path for index storage (stored for potential future use)
     _index_path: PathBuf,
     /// Registered repository paths
     repo_paths: Vec<PathBuf>,
+    /// One serialization point for simultaneous watch and manual refreshes per root.
+    projects: HashMap<PathBuf, ProjectIndex>,
+    initialization_lock: tokio::sync::Mutex<()>,
+    initialization_error: parking_lot::RwLock<Option<String>>,
     /// Cached repo metadata
     repos: DashMap<String, RepoMetadata>,
     /// Symbol index: repo -> symbols
     symbols: DashMap<String, Vec<Symbol>>,
-    /// File content cache (path -> content)
-    file_cache: DashMap<PathBuf, Arc<String>>,
     /// Language parser
     parser: Arc<LanguageParser>,
     /// Git repository handles (when git is enabled)
@@ -164,9 +219,9 @@ pub struct CodeIntelEngine {
     /// Call graphs per repository (when call_graph is enabled)
     call_graphs: DashMap<String, CallGraph>,
     /// Semantic search index
-    search_index: Arc<ConcurrentSearchIndex>,
+    search_indexes: DashMap<String, Arc<ConcurrentSearchIndex>>,
     /// Embedding engine for semantic similarity (TF-IDF)
-    embedding_engine: Arc<EmbeddingEngine>,
+    embedding_engines: DashMap<String, Arc<EmbeddingEngine>>,
     /// Neural embedding engine for semantic search (when neural is enabled)
     neural_engine: Option<Arc<NeuralEngine>>,
     /// Engine options (feature flags)
@@ -187,6 +242,7 @@ pub struct CodeIntelEngine {
     query_cache: Arc<QueryCache>,
     /// Tracks whether background initialization has completed
     initialization_complete: AtomicBool,
+    watch_enabled: AtomicBool,
     /// Number of repositories that have been fully indexed
     indexed_repos_count: AtomicUsize,
     /// Total number of repositories to index
@@ -218,26 +274,38 @@ impl CodeIntelEngine {
         repo_paths: Vec<PathBuf>,
         options: EngineOptions,
     ) -> Result<Self> {
+        Self::with_options_and_directories(index_path, repo_paths, options, HashMap::new()).await
+    }
+
+    /// Open project snapshots and graphs at their previously registered cache locations.
+    ///
+    /// # Errors
+    /// Returns an error when a required project store or configured path cannot be opened.
+    pub async fn with_options_and_directories(
+        index_path: PathBuf,
+        repo_paths: Vec<PathBuf>,
+        options: EngineOptions,
+        directories: HashMap<PathBuf, PathBuf>,
+    ) -> Result<Self> {
+        let directories = IndexStore::resolve_directories(directories)?;
         let expanded_index = expand_path(&index_path)?;
         std::fs::create_dir_all(&expanded_index)?;
 
-        let expanded_repos: Vec<PathBuf> = repo_paths
-            .iter()
-            .map(|p| expand_path(p).unwrap_or_else(|_| p.clone()))
-            .collect();
+        let mut expanded_repos = Vec::new();
+        for root in repo_paths {
+            let expanded = expand_path(&root)?;
+            let resolved = crate::persist::canonicalize_repository(&expanded).unwrap_or(expanded);
+            if !expanded_repos.contains(&resolved) {
+                expanded_repos.push(resolved);
+            }
+        }
 
         // Initialize index store for persistence if enabled
         let index_store = if options.persist_enabled {
-            match IndexStore::new(expanded_index.clone()) {
-                Ok(store) => {
-                    info!("Index persistence enabled, storing in {:?}", expanded_index);
-                    Some(store)
-                }
-                Err(e) => {
-                    warn!("Failed to initialize index store: {}", e);
-                    None
-                }
-            }
+            Some(IndexStore::for_projects(
+                expanded_index.clone(),
+                directories.clone(),
+            )?)
         } else {
             None
         };
@@ -306,28 +374,23 @@ impl CodeIntelEngine {
         // Initialize knowledge graph if graph feature is enabled
         #[cfg(feature = "graph")]
         let knowledge_graph = if options.graph_enabled {
-            let graph_path = options
-                .graph_path
-                .clone()
-                .unwrap_or_else(|| expanded_index.join("graph"));
-            match crate::persistence::KnowledgeGraph::open(&graph_path) {
-                Ok(graph) => {
-                    info!("Knowledge graph opened at {:?}", graph_path);
-                    // Load ontology if the graph is new/empty
-                    if graph.is_empty() {
-                        if let Err(e) = graph.load_ontology() {
-                            warn!("Failed to load ontology into knowledge graph: {}", e);
-                        } else {
-                            info!("Loaded narsil ontology into knowledge graph");
-                        }
-                    }
-                    Some(Arc::new(graph))
+            let graph = if let Some(path) = &options.graph_path {
+                std::fs::create_dir_all(path)?;
+                let graph = crate::persistence::KnowledgeGraph::open(path).with_context(|| {
+                    format!("Cannot open project knowledge graph at {}", path.display())
+                })?;
+                if graph.is_empty() {
+                    graph.load_ontology()?;
                 }
-                Err(e) => {
-                    warn!("Failed to open knowledge graph at {:?}: {}", graph_path, e);
-                    None
-                }
-            }
+                graph
+            } else {
+                crate::persistence::KnowledgeGraph::open_projects(
+                    &expanded_index,
+                    &expanded_repos,
+                    &directories,
+                )?
+            };
+            Some(Arc::new(graph))
         } else {
             None
         };
@@ -337,14 +400,19 @@ impl CodeIntelEngine {
         let engine = Self {
             _index_path: expanded_index,
             repo_paths: expanded_repos.clone(),
+            projects: expanded_repos
+                .iter()
+                .map(|root| (root.clone(), ProjectIndex::default()))
+                .collect(),
+            initialization_lock: tokio::sync::Mutex::new(()),
+            initialization_error: parking_lot::RwLock::new(None),
             repos: DashMap::new(),
             symbols: DashMap::new(),
-            file_cache: DashMap::new(),
             parser: Arc::new(LanguageParser::new()?),
             git_repos: DashMap::new(),
             call_graphs: DashMap::new(),
-            search_index: Arc::new(ConcurrentSearchIndex::new()),
-            embedding_engine: Arc::new(EmbeddingEngine::new(1000)), // 1000-dim TF-IDF vectors
+            search_indexes: DashMap::new(),
+            embedding_engines: DashMap::new(),
             neural_engine,
             options: options.clone(),
             index_store,
@@ -355,6 +423,7 @@ impl CodeIntelEngine {
             analysis_cache,
             query_cache,
             initialization_complete: AtomicBool::new(false),
+            watch_enabled: AtomicBool::new(options.watch_enabled),
             indexed_repos_count: AtomicUsize::new(0),
             total_repos_count: AtomicUsize::new(total_repos),
             #[cfg(feature = "graph")]
@@ -366,22 +435,6 @@ impl CodeIntelEngine {
 
         // Persistent symbols are loaded and validated inside index_repo during
         // deferred initialization, together with all transient query indexes.
-
-        // Initialize call graphs BEFORE indexing (must exist for index_repo to populate them)
-        if options.call_graph_enabled {
-            for repo_path in &expanded_repos {
-                if repo_path.exists() {
-                    let repo_name = repo_path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("unknown")
-                        .to_string();
-                    let call_graph = CallGraph::new();
-                    info!("Call graph initialized for repository: {}", repo_name);
-                    engine.call_graphs.insert(repo_name, call_graph);
-                }
-            }
-        }
 
         // Initialize watch mode if enabled
         if options.watch_enabled {
@@ -404,6 +457,7 @@ impl CodeIntelEngine {
     /// and initializing git. This should be called in the background after
     /// the engine is created to allow the MCP server to respond quickly.
     pub async fn complete_initialization(&self) -> Result<()> {
+        let _init = self.initialization_lock.lock().await;
         if self.initialization_complete.load(Ordering::Acquire) {
             info!("Initialization already complete, skipping");
             return Ok(());
@@ -411,29 +465,21 @@ impl CodeIntelEngine {
 
         info!("Starting background initialization");
 
-        // Index repos that weren't loaded from persistence
+        self.indexed_repos_count.store(0, Ordering::Release);
         for repo_path in &self.repo_paths {
-            if repo_path.exists() {
-                info!("Indexing repository: {:?}", repo_path);
-                if let Err(e) = self.index_repo(repo_path).await {
-                    warn!("Failed to index {:?}: {}", repo_path, e);
-                } else {
-                    self.indexed_repos_count.fetch_add(1, Ordering::Release);
-                }
-            } else {
-                warn!("Repository path does not exist: {:?}", repo_path);
+            if let Err(error) = self.refresh_project(repo_path, None).await {
+                *self.initialization_error.write() =
+                    Some(format!("{}: {error:#}", repo_path.display()));
+                return Err(error);
             }
+            self.indexed_repos_count.fetch_add(1, Ordering::Release);
         }
 
         // Initialize git repos if enabled
         if self.options.git_enabled {
             for repo_path in &self.repo_paths {
                 if repo_path.exists() {
-                    let repo_name = repo_path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("unknown")
-                        .to_string();
+                    let repo_name = self.repo_key(repo_path);
 
                     match GitRepo::new(repo_path) {
                         Ok(git_repo) => {
@@ -448,6 +494,7 @@ impl CodeIntelEngine {
             }
         }
 
+        *self.initialization_error.write() = None;
         self.initialization_complete.store(true, Ordering::Release);
         info!("Background initialization complete");
 
@@ -459,9 +506,26 @@ impl CodeIntelEngine {
         self.initialization_complete.load(Ordering::Acquire)
     }
 
+    /// Enable file subscriptions for an editor joining this engine after startup.
+    pub fn enable_watch(&self) {
+        self.watch_enabled.store(true, Ordering::Release);
+    }
+
+    /// Whether a file subscription has been requested for this engine.
+    #[must_use]
+    pub fn watch_enabled(&self) -> bool {
+        self.watch_enabled.load(Ordering::Acquire)
+    }
+
     /// Get detailed initialization status
     pub fn get_initialization_status(&self) -> HashMap<String, serde_json::Value> {
         let mut status = HashMap::new();
+        if let Some(error) = self.initialization_error.read().as_ref() {
+            status.insert(
+                "last_error".into(),
+                serde_json::Value::String(error.clone()),
+            );
+        }
         status.insert(
             "is_initialized".to_string(),
             serde_json::Value::Bool(self.is_fully_initialized()),
@@ -508,6 +572,11 @@ impl CodeIntelEngine {
         if self.is_fully_initialized() {
             return None;
         }
+        if let Some(error) = self.initialization_error.read().as_ref() {
+            return Some(format!(
+                "Index initialization failed: {error}. Call reindex to retry."
+            ));
+        }
         let files_done = self.indexing_files_done.load(Ordering::Acquire);
         let files_total = self.indexing_files_total.load(Ordering::Acquire);
         let repos_done = self.indexed_repos_count.load(Ordering::Acquire);
@@ -521,33 +590,81 @@ impl CodeIntelEngine {
         ))
     }
 
-    async fn index_repos(&self) -> Result<()> {
-        for repo_path in &self.repo_paths {
-            if repo_path.exists() {
-                info!("Indexing repository: {:?}", repo_path);
-                if let Err(e) = self.index_repo(repo_path).await {
-                    warn!("Failed to index {:?}: {}", repo_path, e);
-                }
-            } else {
-                warn!("Repository path does not exist: {:?}", repo_path);
+    fn repo_key(&self, root: &Path) -> String {
+        let basename = root.file_name().and_then(|name| name.to_str());
+        if let Some(name) = basename {
+            if self
+                .repo_paths
+                .iter()
+                .filter(|other| other.file_name() == root.file_name())
+                .count()
+                == 1
+            {
+                return name.to_owned();
             }
         }
-        Ok(())
+        root.to_string_lossy().into_owned()
     }
 
-    async fn index_repo(&self, path: &Path) -> Result<()> {
-        let start_time = std::time::Instant::now();
-        let repo_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("unknown")
-            .to_string();
+    fn owning_root(&self, path: &Path) -> Option<&PathBuf> {
+        self.repo_paths
+            .iter()
+            .filter(|root| path.starts_with(root))
+            .max_by_key(|root| root.components().count())
+    }
 
-        let mut languages: HashMap<String, LanguageStats> = HashMap::new();
-        let mut symbols_vec: Vec<Symbol> = Vec::new();
-        let mut neural_docs: Vec<crate::neural::NeuralDocument> = Vec::new();
-        let mut file_count = 0;
-        let mut total_lines = 0;
+    fn project_generation(&self, repo: &str) -> u64 {
+        self.get_repo_path(repo)
+            .ok()
+            .and_then(|path| self.owning_root(&path))
+            .map_or(0, |root| {
+                self.projects[root].generation.load(Ordering::Acquire)
+            })
+    }
+
+    /// Hold a consistent generation for the selected project, or for all projects in registration order.
+    pub async fn read_generations(
+        &self,
+        repo: Option<&str>,
+    ) -> Vec<tokio::sync::RwLockReadGuard<'_, ()>> {
+        if let Some(name) = repo.filter(|name| !name.is_empty()) {
+            if let Ok(path) = self.get_repo_path(name) {
+                if let Some(root) = self.owning_root(&path) {
+                    return vec![self.projects[root].published.read().await];
+                }
+            }
+            return Vec::new();
+        }
+        let mut guards = Vec::with_capacity(self.projects.len());
+        for root in &self.repo_paths {
+            guards.push(self.projects[root].published.read().await);
+        }
+        guards
+    }
+
+    /// Visit every relative path and its source bytes in the published search generation.
+    fn for_each_indexed_file(&self, repo_path: &Path, mut visit: impl FnMut(&Path, &str)) {
+        let Some(root) = self.owning_root(repo_path) else {
+            return;
+        };
+        let Some(index) = self
+            .search_indexes
+            .get(&self.repo_key(root))
+            .map(|v| v.clone())
+        else {
+            return;
+        };
+        let prefix = repo_path
+            .strip_prefix(root)
+            .expect("selected containing root");
+        for (path, text) in index.inner.read().file_contents() {
+            if let Ok(relative) = Path::new(path).strip_prefix(prefix) {
+                visit(relative, text);
+            }
+        }
+    }
+
+    fn discover_index_files(&self, path: &Path) -> Result<IndexScope> {
         let ignore = IgnoreService::for_repo(path)
             .with_extra_patterns(&crate::repo::RepoConfig::default().exclude_patterns);
         let limits = self.limits;
@@ -562,6 +679,9 @@ impl CodeIntelEngine {
             .follow_links(false)
             .add_custom_ignore_filename(".narsilignore")
             .filter_entry(|entry| {
+                if entry.depth() == 0 {
+                    return true;
+                }
                 if entry.path_is_symlink() {
                     return false;
                 }
@@ -573,12 +693,18 @@ impl CodeIntelEngine {
             })
             .build();
 
-        let mut files: Vec<PathBuf> = walker
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().map(|ft| ft.is_file()).unwrap_or(false))
-            .map(|e| e.path().to_path_buf())
-            .filter(|file_path| ignore.should_index_file(file_path, limits.max_file_size))
-            .collect();
+        let mut files = Vec::new();
+        for entry in walker {
+            let entry = entry?;
+            if entry.file_type().is_some_and(|kind| kind.is_file())
+                && self.parser.language_for_path(entry.path()).is_some()
+                && ignore
+                    .check_index_file(entry.path(), limits.max_file_size)
+                    .with_context(|| format!("Cannot inspect {}", entry.path().display()))?
+            {
+                files.push(entry.into_path());
+            }
+        }
 
         let compile_scope = CompileCommandsScope::discover(path);
         let compile_commands_scoped = compile_scope.is_some();
@@ -606,276 +732,570 @@ impl CodeIntelEngine {
             files.truncate(limits.max_index_files);
         }
 
-        info!(
-            "Indexing repository {:?} — {} files after ignore (walked {}, cap {}, compile_commands={})",
-            path,
-            files.len(),
+        Ok(IndexScope {
+            files,
             walked,
-            limits.max_index_files,
-            compile_commands_scoped
-        );
-        self.indexing_files_total
-            .store(files.len(), Ordering::Release);
-        self.indexing_files_done.store(0, Ordering::Release);
+            truncated,
+            compile_commands_scoped,
+        })
+    }
 
-        // Reuse extracted symbols only when the current bytes match the saved
-        // content hash. Transient indexes still need every current file.
-        let persisted = self
-            .index_store
-            .as_ref()
-            .and_then(|store| store.load_or_create(path).ok());
-
-        // Parse changed files in parallel, rebuilding trees when callers need them.
-        let metrics = Arc::clone(&self.metrics);
-        let parsed_results: Vec<_> = files
-            .par_iter()
-            .filter_map(|file_path| {
-                let parse_start = std::time::Instant::now();
-                let content = std::fs::read_to_string(file_path).ok()?;
-                let cached = persisted
-                    .as_ref()
-                    .and_then(|index| index.files.get(file_path));
-                let reusable = cached.filter(|cached| {
-                    use sha2::{Digest, Sha256};
-                    cached.content_hash == format!("{:x}", Sha256::digest(content.as_bytes()))
-                });
-                let parsed = if let Some(cached) = reusable {
-                    ParsedFile {
-                        path: file_path.to_string_lossy().to_string(),
-                        language: self.parser.language_for_path(file_path)?.to_string(),
-                        symbols: cached.symbols.clone(),
-                        tree: if self.options.call_graph_enabled {
-                            Some(self.parser.parse_to_tree(file_path, &content).ok()?)
-                        } else {
-                            None
-                        },
-                    }
-                } else {
-                    self.parser.parse_file(file_path, &content).ok()?
-                };
-                if reusable.is_none() || self.options.call_graph_enabled {
-                    metrics.record_file_parse(parse_start.elapsed());
-                }
-                Some((file_path.clone(), content, parsed))
-            })
-            .collect();
-
-        // Collect parsed trees for call graph construction
-        let mut trees_for_callgraph: Vec<(String, String, tree_sitter::Tree)> = Vec::new();
-
-        let parse_total = parsed_results.len();
-        for (file_path, content, parsed) in parsed_results {
-            file_count += 1;
-            self.indexing_files_done
-                .store(file_count, Ordering::Release);
-            if file_count == 1 || file_count % 500 == 0 || file_count == parse_total {
-                info!(
-                    "Indexing {}: {}/{} files, {} symbols so far",
-                    repo_name,
-                    file_count,
-                    parse_total,
-                    symbols_vec.len()
-                );
+    fn flush_snapshot(&self, state: &mut ProjectState) -> Result<bool> {
+        if state.dirty {
+            if let (Some(store), Some(manifest)) = (&self.index_store, &state.manifest) {
+                store.save(manifest)?;
+                state.dirty = false;
+                return Ok(true);
             }
-            let lines = content.lines().count();
-            total_lines += lines;
+        }
+        Ok(false)
+    }
 
-            // Update language stats
-            let lang_stats = languages.entry(parsed.language.clone()).or_default();
-            lang_stats.file_count += 1;
-            lang_stats.line_count += lines;
-            lang_stats.byte_count += content.len();
+    async fn prepare_neural<'a>(
+        &self,
+        repo: &str,
+        files: impl Iterator<Item = &'a FileMetadata>,
+    ) -> Option<crate::neural::PreparedEmbeddings> {
+        let neural = self.neural_engine.clone()?;
+        let documents = files
+            .flat_map(|file| file.symbols.iter().enumerate())
+            .filter_map(|(ordinal, symbol)| {
+                Some(crate::neural::NeuralDocument {
+                    id: NeuralEngine::document_id(repo, &symbol_document_id(symbol, ordinal)),
+                    file_path: symbol.file_path.clone(),
+                    content: symbol.signature.clone()?,
+                    start_line: symbol.start_line,
+                    end_line: symbol.end_line,
+                    symbol_name: Some(symbol.name.clone()),
+                })
+            })
+            .collect::<Vec<_>>();
+        if documents.is_empty() {
+            return Some(Vec::new());
+        }
+        match tokio::task::spawn_blocking(move || neural.prepare_batch(documents))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result)
+        {
+            Ok(prepared) => Some(prepared),
+            Err(error) => {
+                warn!("Neural indexing for {repo} will retry on refresh: {error}");
+                None
+            }
+        }
+    }
 
-            // Collect symbols with file path and index for embeddings
-            let relative_path = file_path
-                .strip_prefix(path)
-                .unwrap_or(&file_path)
-                .to_string_lossy()
-                .to_string();
+    fn prepare_file(
+        &self,
+        root: &Path,
+        path: &Path,
+        cached: Option<&FileMetadata>,
+        cold: bool,
+    ) -> Result<FileUpdate> {
+        use sha2::{Digest, Sha256};
 
-            for mut symbol in parsed.symbols {
-                symbol.file_path = relative_path.clone();
+        if self.parser.language_for_path(path).is_none() {
+            return Ok(FileUpdate::Unchanged);
+        }
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                return Ok(FileUpdate::Skipped(path.to_owned()));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(FileUpdate::Remove(path.to_owned()));
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("Cannot read {}", path.display()))
+            }
+        };
+        let hash = format!("{:x}", Sha256::digest(content.as_bytes()));
+        let reusable = cached.filter(|old| {
+            old.content_hash == hash
+                && old.document.is_some()
+                && (!self.options.call_graph_enabled || old.call_nodes.is_some())
+        });
+        if let Some(cached) = reusable {
+            if !cold {
+                return Ok(FileUpdate::Unchanged);
+            }
+            return Ok(FileUpdate::Install {
+                path: path.to_owned(),
+                content,
+                metadata: Box::new(cached.clone()),
+                changed: false,
+            });
+        }
+        let start = std::time::Instant::now();
+        let relative = path.strip_prefix(root)?.to_string_lossy();
+        let parsed = self.parser.parse_file(path, &content)?;
+        self.metrics.record_file_parse(start.elapsed());
+        let mut symbols = parsed.symbols;
+        for symbol in &mut symbols {
+            symbol.file_path = relative.to_string();
+        }
+        let call_nodes = if self.options.call_graph_enabled {
+            parsed
+                .tree
+                .as_ref()
+                .map(|tree| CallGraph::extract_file_nodes(&relative, &content, tree))
+                .transpose()?
+        } else {
+            None
+        };
+        let document = SearchDocument::file_metadata(&relative, &content);
+        let modified_time = std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map_or(0, |t| t.as_secs());
+        let metadata = FileMetadata {
+            path: path.to_owned(),
+            content_hash: hash,
+            modified_time,
+            size: content.len() as u64,
+            symbols,
+            document: Some(document),
+            call_nodes,
+        };
+        Ok(FileUpdate::Install {
+            path: path.to_owned(),
+            content,
+            metadata: Box::new(metadata),
+            changed: true,
+        })
+    }
 
-                // Index symbol into embedding engine for similarity search
-                if let Some(ref sig) = symbol.signature {
-                    let symbol_id = format!("{}::{}", relative_path, symbol.name);
-                    self.embedding_engine.index_snippet(
-                        symbol_id.clone(),
-                        relative_path.clone(),
-                        sig.clone(),
+    async fn refresh_repo_paths(&self, root: &Path, changed_paths: &[PathBuf]) -> Result<usize> {
+        self.refresh_project(root, Some(changed_paths)).await
+    }
+
+    async fn refresh_project(&self, root: &Path, paths: Option<&[PathBuf]>) -> Result<usize> {
+        let project = self
+            .projects
+            .get(root)
+            .with_context(|| format!("Unknown project root {}", root.display()))?;
+        let started_at_request = project.started_scan.load(Ordering::Acquire);
+        let mut state = project.state.lock().await;
+        let key = self.repo_key(root);
+        let recovering = self
+            .repos
+            .get(&key)
+            .is_some_and(|repo| repo.last_refresh_error.is_some());
+        let paths = paths.filter(|_| !recovering);
+        // Only a full pass started after this request can satisfy a queued scan.
+        if paths.is_none()
+            && !recovering
+            && project.completed_scan.load(Ordering::Acquire) > started_at_request
+        {
+            return Ok(0);
+        }
+        let scan = paths
+            .is_none()
+            .then(|| project.started_scan.fetch_add(1, Ordering::AcqRel) + 1);
+        let result = self.reconcile_project(root, paths, &mut state).await;
+        match &result {
+            Ok(_) => {
+                if let Some(scan) = scan {
+                    project.completed_scan.store(scan, Ordering::Release);
+                }
+            }
+            Err(error) => {
+                let _publish = project.published.write().await;
+                if let Some(mut repo) = self.repos.get_mut(&key) {
+                    let error = format!("{error:#}");
+                    if repo.last_refresh_error.as_ref() != Some(&error) {
+                        repo.last_refresh_error = Some(error);
+                        project.generation.fetch_add(1, Ordering::Release);
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    async fn reconcile_project(
+        &self,
+        root: &Path,
+        paths: Option<&[PathBuf]>,
+        state: &mut ProjectState,
+    ) -> Result<usize> {
+        let started = std::time::Instant::now();
+        let repo_name = self.repo_key(root);
+        let metadata = root
+            .symlink_metadata()
+            .with_context(|| format!("Project root is unavailable: {}", root.display()))?;
+        anyhow::ensure!(
+            metadata.is_dir() && crate::persist::canonicalize_repository(root)? == root,
+            "Project root must remain a directory: {}",
+            root.display()
+        );
+        let cold = !self.repos.contains_key(&repo_name);
+        if state.manifest.is_none() {
+            let saved = self.index_store.as_ref().and_then(|store| store.load(root));
+            state.dirty = saved.is_none() && self.index_store.is_some();
+            state.manifest = Some(saved.unwrap_or_else(|| PersistedIndex::new(root.to_owned())));
+        }
+        let manifest = state
+            .manifest
+            .as_ref()
+            .context("Project manifest is unavailable")?;
+        // New paths must pass the same nested ignore rules, compile scope and file cap as startup.
+        let previous = self.repos.get(&repo_name).map(|repo| repo.clone());
+        let targeted = paths.filter(|paths| {
+            !cold
+                && previous.as_ref().is_some_and(|repo| !repo.truncated)
+                && paths.iter().all(|p| {
+                    manifest.files.contains_key(p)
+                        && p.symlink_metadata().is_ok_and(|m| m.is_file())
+                        && crate::persist::canonicalize_repository(p).is_ok_and(|c| c == *p)
+                })
+        });
+        let mut skipped: HashSet<_> = previous
+            .iter()
+            .flat_map(|repo| repo.skipped_files.iter().cloned())
+            .collect();
+        let mut removed = HashSet::new();
+        let mut scope = if let (Some(paths), Some(previous)) = (targeted, previous.as_ref()) {
+            let ignore = self.ignore_for_repo(root);
+            let mut files = Vec::new();
+            for path in paths {
+                if ignore
+                    .check_index_file(path, self.limits.max_file_size)
+                    .with_context(|| format!("Cannot inspect {}", path.display()))?
+                {
+                    files.push(path.clone());
+                } else {
+                    removed.insert(path.clone());
+                }
+            }
+            IndexScope {
+                files,
+                walked: previous.walked_files.saturating_sub(removed.len()),
+                truncated: false,
+                compile_commands_scoped: previous.compile_commands_scoped,
+            }
+        } else {
+            let mut scope = self.discover_index_files(root)?;
+            let present: HashSet<_> = scope.files.iter().collect();
+            skipped.retain(|relative| present.contains(&root.join(relative)));
+            removed.extend(
+                manifest
+                    .files
+                    .keys()
+                    .filter(|path| !present.contains(path))
+                    .cloned(),
+            );
+            if let Some(events) = paths.filter(|_| !cold) {
+                let events: HashSet<_> = events.iter().collect();
+                scope
+                    .files
+                    .retain(|path| events.contains(path) || !manifest.files.contains_key(path));
+            }
+            scope
+        };
+        scope.files.sort_unstable();
+        scope.files.dedup();
+        self.indexing_files_total
+            .store(scope.files.len(), Ordering::Release);
+        self.indexing_files_done.store(0, Ordering::Release);
+        let updates: Vec<_> = scope
+            .files
+            .par_iter()
+            .map(|path| {
+                let result = self.prepare_file(root, path, manifest.files.get(path), cold);
+                self.indexing_files_done.fetch_add(1, Ordering::Release);
+                result
+            })
+            .collect::<Result<_>>()?;
+        for path in &scope.files {
+            skipped.remove(path.strip_prefix(root)?);
+        }
+        let mut installs = Vec::new();
+        let mut changes = 0;
+        for update in updates {
+            match update {
+                FileUpdate::Install {
+                    path,
+                    content,
+                    metadata,
+                    changed,
+                } => {
+                    changes += usize::from(changed);
+                    installs.push((path, content, metadata));
+                }
+                FileUpdate::Skipped(path) => {
+                    skipped.insert(path.strip_prefix(root)?.to_owned());
+                    if manifest.files.contains_key(&path) {
+                        removed.insert(path);
+                    }
+                }
+                FileUpdate::Remove(path) if manifest.files.contains_key(&path) => {
+                    removed.insert(path);
+                }
+                _ => {}
+            }
+        }
+        changes += removed.len();
+        let mut skipped_files: Vec<_> = skipped.into_iter().collect();
+        skipped_files.sort_unstable();
+        if !cold && changes == 0 {
+            if previous.as_ref().is_some_and(|repo| {
+                repo.truncated != scope.truncated
+                    || repo.walked_files != scope.walked
+                    || repo.compile_commands_scoped != scope.compile_commands_scoped
+                    || repo.skipped_files != skipped_files
+                    || repo.last_refresh_error.is_some()
+            }) {
+                let _publish = self.projects[root].published.write().await;
+                if let Some(mut metadata) = self.repos.get_mut(&repo_name) {
+                    metadata.truncated = scope.truncated;
+                    metadata.walked_files = scope.walked;
+                    metadata.compile_commands_scoped = scope.compile_commands_scoped;
+                    metadata.skipped_files = skipped_files;
+                    metadata.last_refresh_error = None;
+                    self.projects[root]
+                        .generation
+                        .fetch_add(1, Ordering::Release);
+                }
+            }
+            if !state.pending_neural.is_empty() {
+                let pending = state
+                    .pending_neural
+                    .iter()
+                    .filter_map(|path| manifest.files.get(path));
+                if let Some(batch) = self.prepare_neural(&repo_name, pending).await {
+                    let _publish = self.projects[root].published.write().await;
+                    if let Some(neural) = &self.neural_engine {
+                        neural.install_batch(batch);
+                    }
+                    state.pending_neural.clear();
+                }
+            }
+            self.flush_snapshot(state)?;
+            return Ok(0);
+        }
+        // Stage the new membership and links before touching any query-visible objects.
+        let replacing: HashSet<_> = installs.iter().map(|(path, _, _)| path).collect();
+        let records: Vec<_> = manifest
+            .files
+            .iter()
+            .filter(|(path, _)| !removed.contains(*path) && !replacing.contains(*path))
+            .map(|(_, file)| file)
+            .chain(installs.iter().map(|(_, _, file)| file.as_ref()))
+            .collect();
+        let mut symbols = Vec::new();
+        let mut languages = HashMap::<String, LanguageStats>::new();
+        for file in &records {
+            symbols.extend(file.symbols.iter().cloned());
+            let language = self
+                .parser
+                .language_for_path(&file.path)
+                .unwrap_or("unknown");
+            let stats = languages.entry(language.to_owned()).or_default();
+            stats.file_count += 1;
+            stats.line_count += file.document.as_ref().map_or(0, |d| d.end_line);
+            stats.byte_count += file.size as usize;
+        }
+        let call_graph = self.options.call_graph_enabled.then(|| {
+            let nodes = records
+                .iter()
+                .filter_map(|file| file.call_nodes.as_deref())
+                .flatten();
+            CallGraph::from_file_nodes(nodes)
+        });
+        #[cfg(feature = "graph")]
+        let generation = self.knowledge_graph.as_ref().map(|_| {
+            use sha2::{Digest, Sha256};
+            let mut files = records.clone();
+            files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+            let mut digest = Sha256::new();
+            digest.update(concat!("symbol-graph-v1:", env!("CARGO_PKG_VERSION")));
+            for file in files {
+                let path = file.path.as_os_str().as_encoded_bytes();
+                digest.update((path.len() as u64).to_le_bytes());
+                digest.update(path);
+                digest.update(file.content_hash.as_bytes());
+            }
+            format!("{:x}", digest.finalize())
+        });
+        let pending_files = records.iter().copied().filter(|file| {
+            replacing.contains(&file.path) || state.pending_neural.contains(&file.path)
+        });
+        let prepared_neural = self.prepare_neural(&repo_name, pending_files).await;
+        let _publish = self.projects[root].published.write().await;
+        #[cfg(feature = "graph")]
+        if let (Some(graph), Some(generation)) = (&self.knowledge_graph, generation) {
+            graph.replace_root_index(
+                root,
+                &repo_name,
+                &generation,
+                &symbols,
+                records
+                    .iter()
+                    .filter_map(|file| file.path.strip_prefix(root).ok()?.to_str()),
+            )?;
+        }
+        let ProjectState {
+            manifest,
+            pending_neural,
+            ..
+        } = state;
+        let manifest = manifest
+            .as_mut()
+            .context("Project manifest is unavailable")?;
+        let search = self
+            .search_indexes
+            .entry(repo_name.clone())
+            .or_insert_with(|| Arc::new(ConcurrentSearchIndex::new()))
+            .clone();
+        let embeddings = self
+            .embedding_engines
+            .entry(repo_name.clone())
+            .or_insert_with(|| Arc::new(EmbeddingEngine::new(1000)))
+            .clone();
+        let mut chunks = self.projects[root].chunks.write();
+        if !cold {
+            let changed_files = removed
+                .iter()
+                .chain(installs.iter().map(|(path, _, _)| path));
+            for old in changed_files.filter_map(|path| manifest.files.get(path)) {
+                for (ordinal, symbol) in old
+                    .symbols
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.signature.is_some())
+                {
+                    let id = symbol_document_id(symbol, ordinal);
+                    embeddings.remove_document(&id);
+                    if let Some(neural) = &self.neural_engine {
+                        neural.remove_document(&NeuralEngine::document_id(&repo_name, &id));
+                    }
+                }
+            }
+        }
+        for path in removed {
+            pending_neural.remove(&path);
+            manifest.files.remove(&path);
+            let relative = path.strip_prefix(root)?.to_string_lossy();
+            if let Some(cache) = chunks.as_mut() {
+                cache.invalidate(&relative);
+            }
+            search.remove_file(&relative);
+        }
+        for (path, content, entry) in installs {
+            let relative = path.strip_prefix(root)?.to_string_lossy();
+            if let Some(cache) = chunks.as_mut() {
+                cache.invalidate(&relative);
+            }
+            for (ordinal, symbol) in entry.symbols.iter().enumerate() {
+                if let Some(signature) = &symbol.signature {
+                    let id = symbol_document_id(symbol, ordinal);
+                    embeddings.index_snippet(
+                        id,
+                        relative.to_string(),
+                        signature.clone(),
                         symbol.start_line,
                         symbol.end_line,
                     );
-
-                    // Collect for neural batch indexing if enabled
-                    if self.neural_engine.is_some() {
-                        neural_docs.push(crate::neural::NeuralDocument {
-                            id: symbol_id,
-                            file_path: relative_path.clone(),
-                            content: sig.clone(),
-                            start_line: symbol.start_line,
-                            end_line: symbol.end_line,
-                            symbol_name: Some(symbol.name.clone()),
-                        });
-                    }
-                }
-
-                symbols_vec.push(symbol);
-            }
-
-            // Cache file content (bounded so kernel-scale trees cannot pin tens of GiB)
-            self.cache_file_content(file_path.clone(), Arc::new(content.clone()));
-
-            // Index file for semantic search
-            self.search_index.index_file(&relative_path, &content);
-
-            // Collect tree for call graph if enabled and tree exists
-            if self.options.call_graph_enabled {
-                if let Some(tree) = parsed.tree {
-                    trees_for_callgraph.push((relative_path, content, tree));
                 }
             }
+            if let Some(mut document) = entry.document.clone() {
+                document.content = content;
+                search.add_document(document);
+            }
+            if self.neural_engine.is_some() {
+                pending_neural.insert(path.clone());
+            }
+            manifest.files.insert(path, *entry);
         }
-
-        let metadata = RepoMetadata {
-            name: repo_name.clone(),
-            path: path.to_path_buf(),
+        drop(chunks);
+        if let Some(graph) = call_graph {
+            self.call_graphs.insert(repo_name.clone(), graph);
+        }
+        let file_count = manifest.files.len();
+        self.metrics.record_repo_index(
+            repo_name.clone(),
+            started.elapsed(),
             file_count,
-            total_lines,
-            languages,
-            last_indexed: SystemTime::now(),
-            truncated,
-            walked_files: walked,
-            compile_commands_scoped,
-        };
-
-        info!(
-            "Indexed {} files, {} symbols in {}",
-            file_count,
-            symbols_vec.len(),
-            repo_name
+            symbols.len(),
         );
-
-        // Batch index neural embeddings if enabled
-        if let Some(ref neural) = self.neural_engine {
-            if !neural_docs.is_empty() {
-                info!(
-                    "Generating neural embeddings for {} symbols...",
-                    neural_docs.len()
-                );
-                let items: Vec<(crate::neural::NeuralDocument,)> =
-                    neural_docs.into_iter().map(|d| (d,)).collect();
-                if let Err(e) = neural.index_batch(&items) {
-                    warn!("Failed to batch index neural embeddings: {}", e);
-                } else {
-                    info!("Neural embeddings indexed successfully");
-                }
-            }
+        self.repos.insert(
+            repo_name.clone(),
+            RepoMetadata {
+                name: repo_name.clone(),
+                path: root.to_owned(),
+                file_count,
+                total_lines: languages.values().map(|stats| stats.line_count).sum(),
+                languages,
+                last_indexed: SystemTime::now(),
+                truncated: scope.truncated,
+                walked_files: scope.walked,
+                compile_commands_scoped: scope.compile_commands_scoped,
+                skipped_files,
+                last_refresh_error: None,
+            },
+        );
+        self.symbols.insert(repo_name.clone(), symbols);
+        self.projects[root]
+            .generation
+            .fetch_add(1, Ordering::Release);
+        self.query_cache.invalidate_matching(|key| {
+            key.repo == "*" || key.repo == repo_name || Path::new(&key.repo).starts_with(root)
+        });
+        self.invalidate_cache_for_repo(&repo_name);
+        if changes != 0 {
+            manifest.updated_at = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)?
+                .as_secs();
+            state.dirty = self.index_store.is_some();
         }
-
-        // Record indexing metrics
-        let elapsed = start_time.elapsed();
-        self.metrics
-            .record_repo_index(repo_name.clone(), elapsed, file_count, symbols_vec.len());
-
-        self.repos.insert(repo_name.clone(), metadata);
-        self.symbols.insert(repo_name.clone(), symbols_vec);
-
-        // Build call graph if enabled
-        if self.options.call_graph_enabled {
-            self.call_graphs.insert(repo_name.clone(), CallGraph::new());
-            if let Some(call_graph) = self.call_graphs.get(&repo_name) {
-                if let Err(e) = call_graph.build_from_files(&trees_for_callgraph) {
-                    warn!("Failed to build call graph for {}: {}", repo_name, e);
-                } else {
-                    info!(
-                        "Built call graph for {} with {} files",
-                        repo_name,
-                        trees_for_callgraph.len()
-                    );
-                }
-            }
+        if let (Some(neural), Some(batch)) = (&self.neural_engine, prepared_neural) {
+            neural.install_batch(batch);
+            state.pending_neural.clear();
         }
+        drop(_publish);
+        self.flush_snapshot(state)?;
+        Ok(changes)
+    }
 
-        // Transform symbols to RDF knowledge graph if enabled
-        #[cfg(feature = "graph")]
-        if let Some(ref graph) = self.knowledge_graph {
-            use crate::persistence::{RepositoryTransformer, SymbolTransformer};
-
-            // Get the symbols we just indexed
-            if let Some(symbols) = self.symbols.get(&repo_name) {
-                let symbol_count = symbols.len();
-                if let Err(e) = SymbolTransformer::transform_many(graph, &repo_name, symbols.iter())
-                {
-                    warn!(
-                        "Failed to transform symbols to RDF for {}: {}",
-                        repo_name, e
-                    );
-                } else {
-                    // Also add repository metadata
-                    let file_paths: Vec<String> = symbols
-                        .iter()
-                        .map(|s| s.file_path.clone())
-                        .collect::<std::collections::HashSet<_>>()
-                        .into_iter()
-                        .collect();
-                    if let Err(e) = RepositoryTransformer::transform(
-                        graph,
-                        &repo_name,
-                        file_paths.iter().map(|s| s.as_str()),
-                    ) {
-                        warn!(
-                            "Failed to transform repository metadata to RDF for {}: {}",
-                            repo_name, e
-                        );
-                    } else {
-                        info!(
-                            "Transformed {} symbols to RDF knowledge graph for {}",
-                            symbol_count, repo_name
-                        );
-                    }
-                }
-            }
+    /// Refresh registered roots, retaining each current generation until its replacement is ready.
+    pub async fn reindex_all(&self) -> Result<()> {
+        if !self.is_fully_initialized() {
+            return self.complete_initialization().await;
         }
-
-        if self.options.persist_enabled {
-            if let Err(e) = self.save_index().await {
-                warn!(
-                    "Failed to persist index after indexing {}: {}",
-                    repo_name, e
-                );
-            }
+        for root in &self.repo_paths {
+            self.refresh_project(root, None).await?;
         }
-
         Ok(())
     }
 
-    pub async fn reindex_all(&self) -> Result<()> {
-        self.repos.clear();
-        self.symbols.clear();
-        self.file_cache.clear();
-        self.search_index.clear();
-        self.embedding_engine.clear();
-        // Clear all caches on full reindex
-        self.analysis_cache.clear();
-        self.query_cache.clear();
-        self.index_repos().await
-    }
-
+    /// Reconcile the selected project, or all registered roots when omitted.
     pub async fn reindex(&self, repo: Option<&str>) -> Result<String> {
-        match repo {
-            Some(name) => {
-                self.get_repo_path(name)?;
-                // Search and embedding indexes are shared across repositories.
-                // Rebuild them together to remove obsolete documents without
-                // dropping results from the other repositories.
-                self.reindex_all().await?;
-                Ok(format!("Re-indexed repository: {}", name))
-            }
-            None => {
-                self.reindex_all().await?;
-                Ok("Re-indexed all repositories".to_string())
-            }
+        if !self.is_fully_initialized() {
+            self.complete_initialization().await?;
+            return match repo {
+                Some(name) => {
+                    self.get_repo_path(name)?;
+                    Ok(format!("Re-indexed repository: {name}"))
+                }
+                None => Ok("Re-indexed all repositories".into()),
+            };
+        }
+        if let Some(name) = repo {
+            let path = self.get_repo_path(name)?;
+            let root = self
+                .repo_paths
+                .iter()
+                .filter(|root| path.starts_with(root))
+                .max_by_key(|root| root.components().count())
+                .context("Cannot resolve project for refresh")?;
+            self.refresh_project(root, None).await?;
+            Ok(format!("Re-indexed repository: {name}"))
+        } else {
+            self.reindex_all().await?;
+            Ok("Re-indexed all repositories".to_string())
         }
     }
 
@@ -896,37 +1316,36 @@ impl CodeIntelEngine {
             ));
         }
 
-        // If input looks like a path, validate it against indexed repos
-        if name.contains('/') || name.contains('\\') {
-            let as_path = PathBuf::from(name);
-            for entry in self.repos.iter() {
-                let repo_path = &entry.value().path;
-                // Compare non-canonical paths first (fast path)
-                if as_path == *repo_path || as_path.starts_with(repo_path) {
-                    return Ok(as_path);
-                }
-                // Compare canonical forms (handles symlinks like /var -> /private/var on macOS)
-                if let (Ok(canonical), Ok(repo_canonical)) =
-                    (as_path.canonicalize(), repo_path.canonicalize())
-                {
-                    if canonical == repo_canonical || canonical.starts_with(&repo_canonical) {
-                        return Ok(canonical);
-                    }
+        if let Some((root, _)) = self.projects.get_key_value(Path::new(name)) {
+            return Ok(root.clone());
+        }
+        // A project path may be an alias or a contained directory. Always resolve
+        // filesystem components before deciding which registered root owns it.
+        if Path::new(name).components().count() > 1 {
+            if let Ok(path) = crate::persist::canonicalize_repository(Path::new(name)) {
+                if self.owning_root(&path).is_some() {
+                    return Ok(path);
                 }
             }
-            // Path didn't match any indexed repo — fall through to name lookup
         }
 
-        // Look up by name
-        self.repos.get(name).map(|r| r.path.clone()).ok_or_else(|| {
-            let repo_names: Vec<_> = self.repos.iter().map(|r| r.key().clone()).collect();
-            anyhow!(
-                "Repository '{}' not found. Available repositories: {}. \
+        // A registered name is available even before its first publication.
+        if let Some(repo) = self.repos.get(name) {
+            return Ok(repo.path.clone());
+        }
+        self.repo_paths
+            .iter()
+            .find(|root| self.repo_key(root) == name)
+            .cloned()
+            .ok_or_else(|| {
+                let repo_names: Vec<_> = self.repos.iter().map(|r| r.key().clone()).collect();
+                anyhow!(
+                    "Repository '{}' not found. Available repositories: {}. \
                  Use list_repos to see all indexed repositories.",
-                name,
-                repo_names.join(", ")
-            )
-        })
+                    name,
+                    repo_names.join(", ")
+                )
+            })
     }
 
     /// Get a reference to the engine options
@@ -938,13 +1357,6 @@ impl CodeIntelEngine {
     #[must_use]
     pub fn index_limits(&self) -> IndexLimits {
         self.limits
-    }
-
-    fn cache_file_content(&self, path: PathBuf, content: Arc<String>) {
-        if self.file_cache.len() >= self.limits.max_cached_files {
-            return;
-        }
-        self.file_cache.insert(path, content);
     }
 
     fn ignore_for_repo(&self, repo_path: &Path) -> IgnoreService {
@@ -959,6 +1371,17 @@ impl CodeIntelEngine {
     #[must_use]
     pub fn knowledge_graph(&self) -> Option<Arc<crate::persistence::KnowledgeGraph>> {
         self.knowledge_graph.clone()
+    }
+
+    /// Finish language-server sessions and reap their child processes at owner shutdown.
+    ///
+    /// # Errors
+    /// Returns an error if an unresponsive child cannot be terminated.
+    pub async fn shutdown_language_servers(&self) -> Result<()> {
+        if let Some(manager) = &self.lsp_manager {
+            manager.shutdown_all().await?;
+        }
+        Ok(())
     }
 
     /// Get cache statistics for metrics reporting
@@ -977,43 +1400,6 @@ impl CodeIntelEngine {
     #[must_use]
     pub fn is_cache_enabled(&self) -> bool {
         self.options.cache_enabled
-    }
-
-    /// Compute a hash of the repository's file modification times for cache invalidation.
-    /// This hash changes when any file in the repo is modified, added, or deleted.
-    fn compute_repo_hash(&self, repo_name: &str) -> String {
-        use sha2::{Digest, Sha256};
-
-        let mut hasher = Sha256::new();
-
-        // Get repo path for filtering
-        if let Ok(repo_path) = self.get_repo_path(repo_name) {
-            // Collect all file mtimes from this repo
-            let mut file_info: Vec<(PathBuf, SystemTime)> = self
-                .file_cache
-                .iter()
-                .filter(|entry| entry.key().starts_with(&repo_path))
-                .filter_map(|entry| {
-                    let path = entry.key().clone();
-                    std::fs::metadata(&path)
-                        .ok()
-                        .and_then(|m| m.modified().ok())
-                        .map(|mtime| (path, mtime))
-                })
-                .collect();
-
-            // Sort for deterministic ordering
-            file_info.sort_by(|a, b| a.0.cmp(&b.0));
-
-            for (path, mtime) in file_info {
-                hasher.update(path.to_string_lossy().as_bytes());
-                if let Ok(duration) = mtime.duration_since(std::time::UNIX_EPOCH) {
-                    hasher.update(duration.as_secs().to_le_bytes());
-                }
-            }
-        }
-
-        format!("{:x}", hasher.finalize())
     }
 
     /// Clear cache entries for a specific repository (e.g., after reindexing)
@@ -1086,49 +1472,41 @@ impl CodeIntelEngine {
         let mut output = String::new();
         output.push_str(&format!("# Project Structure: {}\n\n```\n", repo));
 
-        self.build_tree(&path, 0, max_depth, &mut output)?;
+        let walker = ignore::WalkBuilder::new(&path)
+            .max_depth(Some(max_depth))
+            .require_git(false)
+            .hidden(false)
+            .follow_links(false)
+            .add_custom_ignore_filename(".narsilignore")
+            .filter_entry(|entry| {
+                if entry.path_is_symlink() {
+                    return false;
+                }
+                let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
+                let name = entry.file_name().to_string_lossy();
+                entry.depth() == 0
+                    || !is_dir
+                    || !(name.starts_with('.') || crate::ignore::is_denied_dir_name(&name))
+            })
+            .sort_by_file_path(|a, b| b.is_dir().cmp(&a.is_dir()).then_with(|| a.cmp(b)))
+            .build();
+        for entry in walker {
+            let entry = entry?;
+            let indent = "  ".repeat(entry.depth());
+            let name = entry.file_name().to_string_lossy();
+            if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+                output.push_str(&format!("{indent}📁 {name}/\n"));
+            } else {
+                let size = format_size(entry.metadata()?.len());
+                output.push_str(&format!(
+                    "{indent}{} {name} ({size})\n",
+                    get_file_icon(&name)
+                ));
+            }
+        }
 
         output.push_str("```\n");
         Ok(output)
-    }
-
-    fn build_tree(
-        &self,
-        current: &Path,
-        depth: usize,
-        max_depth: usize,
-        output: &mut String,
-    ) -> Result<()> {
-        if depth > max_depth {
-            return Ok(());
-        }
-
-        let indent = "  ".repeat(depth);
-        let name = current.file_name().and_then(|n| n.to_str()).unwrap_or(".");
-
-        if current.is_dir() {
-            // Skip hidden and common non-essential directories (but not at root level,
-            // since the repo itself might be in a hidden directory like ~/.dotfiles)
-            if depth > 0 && (name.starts_with('.') || crate::ignore::is_denied_dir_name(name)) {
-                return Ok(());
-            }
-
-            output.push_str(&format!("{}{} {}/\n", indent, "\u{1f4c1}", name));
-
-            let mut entries: Vec<_> = std::fs::read_dir(current)?.filter_map(|e| e.ok()).collect();
-            entries.sort_by_key(|e| (!e.path().is_dir(), e.file_name()));
-
-            for entry in entries {
-                self.build_tree(&entry.path(), depth + 1, max_depth, output)?;
-            }
-        } else {
-            let size = std::fs::metadata(current).map(|m| m.len()).unwrap_or(0);
-            let size_str = format_size(size);
-            let icon = get_file_icon(name);
-            output.push_str(&format!("{}{} {} ({})\n", indent, icon, name, size_str));
-        }
-
-        Ok(())
     }
 
     pub async fn find_symbols(
@@ -1141,6 +1519,9 @@ impl CodeIntelEngine {
     ) -> Result<String> {
         use crate::security_rules::is_test_file;
 
+        let path = self.get_repo_path(repo)?;
+        let name = self.repo_key(self.owning_root(&path).context("Unknown project")?);
+        let repo = name.as_str();
         // Build cache key from query parameters
         let cache_key = {
             let options = SearchOptions {
@@ -1330,6 +1711,12 @@ impl CodeIntelEngine {
     ) -> Result<String> {
         use crate::security_rules::is_test_file;
 
+        let scope = repo
+            .filter(|s| !s.is_empty())
+            .map(|name| self.get_repo_path(name))
+            .transpose()?;
+        let repo = scope.as_ref().map(|path| path.to_string_lossy());
+        let repo = repo.as_deref();
         // Build cache key from query parameters
         let cache_key = {
             let options = SearchOptions {
@@ -1364,19 +1751,24 @@ impl CodeIntelEngine {
                 Err(_) => continue,
             };
 
-            // Search through cached files
-            for entry in self.file_cache.iter() {
-                let file_path = entry.key();
-
-                // Check if file is in this repo
-                if !file_path.starts_with(&repo_path) {
+            let Some(root) = self
+                .repo_paths
+                .iter()
+                .filter(|root| repo_path.starts_with(root))
+                .max_by_key(|root| root.components().count())
+            else {
+                continue;
+            };
+            let Some(index) = self.search_indexes.get(&self.repo_key(root)) else {
+                continue;
+            };
+            let subdirectory = repo_path.strip_prefix(root)?;
+            let documents = index.inner.read();
+            for (path, content) in documents.file_contents() {
+                let Ok(rel_path) = Path::new(path).strip_prefix(subdirectory) else {
                     continue;
-                }
-
-                let rel_path = file_path
-                    .strip_prefix(&repo_path)
-                    .unwrap_or(file_path)
-                    .to_string_lossy();
+                };
+                let rel_path = rel_path.to_string_lossy();
 
                 // Skip test files if exclude_tests is enabled
                 if exclude_tests && is_test_file(&rel_path) {
@@ -1390,7 +1782,6 @@ impl CodeIntelEngine {
                     }
                 }
 
-                let content = entry.value();
                 let lines: Vec<&str> = content.lines().collect();
 
                 // Simple text search with scoring
@@ -1474,6 +1865,14 @@ impl CodeIntelEngine {
         let lines: Vec<&str> = content.lines().collect();
         let start = start_line.unwrap_or(1).saturating_sub(1);
         let end = end_line.unwrap_or(lines.len()).min(lines.len());
+        if start_line == Some(0)
+            || end_line == Some(0)
+            || start > end
+            || (start_line.is_some() && start >= lines.len())
+            || start_line.zip(end_line).is_some_and(|(from, to)| from > to)
+        {
+            anyhow::bail!("Invalid line range for {path} ({} lines)", lines.len());
+        }
 
         let mut output = String::new();
         output.push_str(&format!("# {}\n\n", path));
@@ -1568,25 +1967,14 @@ impl CodeIntelEngine {
     ) -> Vec<(String, usize, String)> {
         let mut references = Vec::new();
 
-        for entry in self.file_cache.iter() {
-            let file_path = entry.key();
-            if !file_path.starts_with(repo_path) {
-                continue;
-            }
-
-            let rel_path = file_path
-                .strip_prefix(repo_path)
-                .unwrap_or(file_path)
-                .to_string_lossy()
-                .to_string();
-
-            let content = entry.value();
+        self.for_each_indexed_file(repo_path, |path, content| {
+            let rel_path = path.to_string_lossy();
             for (line_num, line) in content.lines().enumerate() {
                 if line.contains(symbol) {
-                    references.push((rel_path.clone(), line_num + 1, line.trim().to_string()));
+                    references.push((rel_path.to_string(), line_num + 1, line.trim().to_owned()));
                 }
             }
-        }
+        });
 
         references
     }
@@ -1708,140 +2096,56 @@ impl CodeIntelEngine {
                 .and_then(|n| n.to_str())
                 .unwrap_or("");
 
-            for entry in self.file_cache.iter() {
-                let fp = entry.key();
-                if !fp.starts_with(&repo_path) || fp == &file_path {
-                    continue;
+            self.for_each_indexed_file(&repo_path, |relative, content| {
+                if repo_path.join(relative) != file_path && content.contains(module_name) {
+                    output.push_str(&format!("- `{}`\n", relative.display()));
                 }
-
-                let content = entry.value();
-                if content.contains(module_name) {
-                    let rel_path = fp.strip_prefix(&repo_path).unwrap_or(fp).to_string_lossy();
-                    output.push_str(&format!("- `{}`\n", rel_path));
-                }
-            }
+            });
         }
 
         Ok(output)
     }
 
     pub async fn read_resource(&self, uri: &str) -> Result<String> {
-        // Parse URI like "file:///path/to/file"
-        let path_str = uri.strip_prefix("file://").unwrap_or(uri);
-        let requested_path = Path::new(path_str);
-
-        // Security: Validate the path is within one of the indexed repositories
-        // Try to canonicalize the requested path first
-        let canonical_requested = requested_path
-            .canonicalize()
+        let requested_path = if uri.starts_with("file://") {
+            url::Url::parse(uri)?
+                .to_file_path()
+                .map_err(|()| anyhow!("Invalid file URI"))?
+        } else {
+            PathBuf::from(uri)
+        };
+        let canonical_requested = crate::persist::canonicalize_repository(&requested_path)
             .context("Path does not exist or cannot be accessed")?;
-
-        // Check if the path is within any indexed repository
-        for repo_entry in self.repos.iter() {
-            let repo_meta = repo_entry.value();
-            if let Ok(canonical_root) = repo_meta.path.canonicalize() {
-                if canonical_requested.starts_with(&canonical_root) {
-                    // Path is within this repository, safe to read
-                    return std::fs::read_to_string(&canonical_requested)
-                        .context("Failed to read resource");
-                }
-            }
+        if self
+            .owning_root(&canonical_requested)
+            .is_some_and(|root| self.repos.contains_key(&self.repo_key(root)))
+        {
+            return std::fs::read_to_string(&canonical_requested)
+                .context("Failed to read resource");
         }
-
-        // Path is not within any indexed repository - reject the request
         Err(anyhow!(
             "Access denied: path '{}' is outside all indexed repositories",
-            path_str
+            requested_path.display()
         ))
     }
 
     // === Persistence Methods ===
 
-    /// Save the current index to disk
+    /// Flush pending repository snapshots. An unchanged generation requires no writes.
     pub async fn save_index(&self) -> Result<String> {
-        if !self.options.persist_enabled {
+        if self.index_store.is_none() {
             return Ok(
                 "Persistence is not enabled. Start with --persist flag to enable.".to_string(),
             );
         }
-
-        let store = match &self.index_store {
-            Some(s) => s,
-            None => return Err(anyhow!("Index store not initialized")),
-        };
-
-        let mut saved_count = 0;
-        for repo_path in &self.repo_paths {
-            let repo_name = repo_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("unknown")
-                .to_string();
-
-            if !self.repos.contains_key(&repo_name) {
-                continue;
+        let mut saved = 0;
+        for project in self.projects.values() {
+            if self.flush_snapshot(&mut *project.state.lock().await)? {
+                saved += 1;
             }
-
-            // Bind persisted symbols to the bytes that were actually indexed,
-            // not a later disk read that could already contain different code.
-            let mut persisted = PersistedIndex::new(repo_path.clone());
-
-            // Populate with current symbols
-            if let Some(symbols) = self.symbols.get(&repo_name) {
-                // Group symbols by file path
-                let mut by_file: HashMap<String, Vec<Symbol>> = HashMap::new();
-                for sym in symbols.iter() {
-                    by_file
-                        .entry(sym.file_path.clone())
-                        .or_default()
-                        .push(sym.clone());
-                }
-
-                // Create file metadata for each file
-                for (file_path, file_symbols) in by_file {
-                    let full_path = repo_path.join(&file_path);
-                    if let Ok(metadata) = std::fs::metadata(&full_path) {
-                        let modified = metadata
-                            .modified()
-                            .ok()
-                            .and_then(|m| m.duration_since(SystemTime::UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
-
-                        let content_hash = if let Some(content) = self.file_cache.get(&full_path) {
-                            use sha2::{Digest, Sha256};
-                            format!("{:x}", Sha256::digest(content.as_bytes()))
-                        } else {
-                            continue;
-                        };
-
-                        persisted.files.insert(
-                            full_path.clone(),
-                            crate::persist::FileMetadata {
-                                path: full_path,
-                                content_hash,
-                                modified_time: modified,
-                                size: metadata.len(),
-                                symbols: file_symbols,
-                            },
-                        );
-                    }
-                }
-            }
-
-            // Save the index
-            store.save(&persisted)?;
-            saved_count += 1;
-            info!(
-                "Saved index for {} ({} files)",
-                repo_name,
-                persisted.files.len()
-            );
         }
-
         Ok(format!(
-            "Saved {} repository index(es) to disk successfully.",
-            saved_count
+            "Saved {saved} repository index(es) to disk successfully."
         ))
     }
 
@@ -1850,7 +2154,7 @@ impl CodeIntelEngine {
     /// Returns None if watch mode is not enabled.
     #[cfg(feature = "native")]
     pub fn create_file_watcher(&self) -> Option<crate::persist::FileWatcher> {
-        if !self.options.watch_enabled {
+        if !self.watch_enabled() {
             return None;
         }
 
@@ -1876,32 +2180,29 @@ impl CodeIntelEngine {
     /// Returns the watcher and a receiver for batched file change events.
     /// Returns None if watch mode is not enabled.
     #[cfg(feature = "native")]
-    pub fn create_async_file_watcher(
-        &self,
-    ) -> Option<(
-        crate::persist::AsyncFileWatcher,
-        tokio::sync::mpsc::Receiver<Vec<crate::persist::FileChange>>,
-    )> {
-        if !self.options.watch_enabled {
+    pub fn create_async_file_watcher(&self) -> Option<crate::persist::WatchRegistration> {
+        if !self.watch_enabled() {
             return None;
         }
-
-        match crate::persist::AsyncFileWatcher::new() {
-            Ok((mut watcher, rx)) => {
-                for repo_path in &self.repo_paths {
-                    if repo_path.exists() {
-                        if let Err(e) = watcher.watch(repo_path) {
-                            warn!("Failed to watch {:?}: {}", repo_path, e);
-                        }
-                    }
-                }
-                Some((watcher, rx))
-            }
-            Err(e) => {
-                warn!("Failed to create async file watcher: {}", e);
+        match self.register_async_file_watcher() {
+            Ok(registration) => Some(registration),
+            Err(error) => {
+                warn!("Failed to register file watcher: {error:#}");
                 None
             }
         }
+    }
+
+    /// Subscribe to every configured project or release the partial subscription.
+    pub(crate) fn register_async_file_watcher(&self) -> Result<crate::persist::WatchRegistration> {
+        anyhow::ensure!(!self.repo_paths.is_empty(), "No project roots to watch");
+        let (mut watcher, rx) = crate::persist::AsyncFileWatcher::new()?;
+        for root in &self.repo_paths {
+            watcher
+                .watch(root)
+                .with_context(|| format!("Cannot watch project {}", root.display()))?;
+        }
+        Ok((watcher, rx))
     }
 
     /// Process file changes detected by the watcher.
@@ -1912,109 +2213,42 @@ impl CodeIntelEngine {
     ) -> Result<usize> {
         use crate::persist::ChangeType;
 
-        let mut count = 0;
-
-        for change in changes {
-            // Find which repo this file belongs to. Notify may emit canonical
-            // paths even when the user supplied a symlinked path (for example
-            // `/private/var/...` vs `/var/...` on macOS), so compare both raw
-            // and canonical forms.
-            let repo_path = self
-                .repo_paths
-                .iter()
-                .find(|p| path_is_within_repo(&change.path, p));
-
-            let repo_path = match repo_path {
-                Some(p) => p,
-                None => continue,
+        let mut changed_count = 0;
+        let mut failures = Vec::new();
+        for root in &self.repo_paths {
+            let mut paths = Vec::new();
+            let mut reconcile = false;
+            for change in changes {
+                if let Some(path) = watch_path_in_root(&change.path, root) {
+                    if change.change_type == ChangeType::Reconcile {
+                        reconcile = true;
+                    } else {
+                        paths.push(path);
+                    }
+                }
+            }
+            if !reconcile && paths.is_empty() {
+                continue;
+            }
+            let result = if reconcile {
+                self.refresh_project(root, None).await
+            } else {
+                paths.sort();
+                paths.dedup();
+                self.refresh_repo_paths(root, &paths).await
             };
-
-            let ignore = self.ignore_for_repo(repo_path);
-            if ignore.should_skip_watch(&change.path) {
-                debug!("Skipping ignored watch path: {:?}", change.path);
-                continue;
-            }
-            if !ignore.should_index_file(&change.path, self.limits.max_file_size)
-                && change.change_type != crate::persist::ChangeType::Deleted
-            {
-                continue;
-            }
-
-            let repo_name = repo_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("unknown")
-                .to_string();
-
-            match change.change_type {
-                ChangeType::Created | ChangeType::Modified => {
-                    // Re-index the changed file
-                    if let Ok(content) = std::fs::read_to_string(&change.path) {
-                        if let Ok(parsed) = self.parser.parse_file(&change.path, &content) {
-                            let rel_path = change
-                                .path
-                                .strip_prefix(repo_path)
-                                .unwrap_or(&change.path)
-                                .to_string_lossy()
-                                .to_string();
-
-                            // Update symbols for this file
-                            if let Some(mut symbols) = self.symbols.get_mut(&repo_name) {
-                                // Remove old symbols from this file
-                                symbols.retain(|s| s.file_path != rel_path);
-
-                                // Add new symbols
-                                for mut symbol in parsed.symbols {
-                                    symbol.file_path = rel_path.clone();
-                                    symbols.push(symbol);
-                                }
-                            }
-
-                            // Update file cache
-                            self.cache_file_content(change.path.clone(), Arc::new(content.clone()));
-
-                            // Update search index
-                            self.search_index.index_file(&rel_path, &content);
-
-                            // Smart cache invalidation - only invalidate entries that depend on this file
-                            self.query_cache.invalidate_for_file(&rel_path);
-
-                            info!("Re-indexed file: {}", rel_path);
-                            count += 1;
-                        }
-                    }
-                }
-                ChangeType::Deleted => {
-                    let rel_path = change
-                        .path
-                        .strip_prefix(repo_path)
-                        .unwrap_or(&change.path)
-                        .to_string_lossy()
-                        .to_string();
-
-                    // Remove symbols for this file
-                    if let Some(mut symbols) = self.symbols.get_mut(&repo_name) {
-                        symbols.retain(|s| s.file_path != rel_path);
-                    }
-
-                    // Remove from file cache
-                    self.file_cache.remove(&change.path);
-
-                    // Smart cache invalidation - only invalidate entries that depend on this file
-                    self.query_cache.invalidate_for_file(&rel_path);
-
-                    info!("Removed file from index: {}", rel_path);
-                    count += 1;
-                }
+            match result {
+                Ok(count) => changed_count += count,
+                Err(error) => failures.push(format!("{}: {error:#}", root.display())),
             }
         }
-
-        // Save index if persistence is enabled
-        if self.options.persist_enabled && count > 0 {
-            let _ = self.save_index().await;
+        if !failures.is_empty() {
+            return Err(anyhow!(
+                "Unable to refresh changed files: {}",
+                failures.join(", ")
+            ));
         }
-
-        Ok(count)
+        Ok(changed_count)
     }
 
     // === Git Integration Methods ===
@@ -2287,7 +2521,7 @@ impl CodeIntelEngine {
         Ok(output)
     }
 
-    /// Bounded security gate: scan + injection check with a pass/fail verdict.
+    /// Combine rule and injection scans into a PASS, FAIL or INCOMPLETE verdict.
     pub async fn security_gate(
         &self,
         repo: &str,
@@ -2295,38 +2529,43 @@ impl CodeIntelEngine {
         severity_threshold: Option<&str>,
     ) -> Result<String> {
         let threshold = severity_threshold.unwrap_or("high");
-        let scan = self
-            .scan_security(
-                repo,
-                SecurityScanOptions {
-                    path,
-                    severity_threshold: Some(threshold),
-                    max_findings: Some(40),
-                    exclude_tests: Some(true),
-                    ..Default::default()
-                },
-            )
-            .await?;
-        let injections = self
-            .find_injection_vulnerabilities(repo, path, Some(true), &["all".to_string()])
-            .await
-            .unwrap_or_else(|err| format!("Injection scan unavailable: {}\n", err));
-
-        let scan_clean = scan.contains("No security issues found");
-        let injection_clean = injections.contains("No vulnerabilities detected")
-            || injections.contains("Injection scan unavailable");
-        let verdict = if scan_clean && injection_clean {
-            "PASS"
-        } else {
+        let scan = self.security_report(
+            repo,
+            &SecurityScanOptions {
+                path,
+                severity_threshold: Some(threshold),
+                max_findings: Some(40),
+                exclude_tests: Some(true),
+                ..Default::default()
+            },
+        );
+        let injections = self.injection_report(repo, path, Some(true), &[]);
+        let reports = [scan, injections];
+        let minimum = parse_severity_threshold(Some(threshold));
+        let incomplete = reports
+            .iter()
+            .any(|result| result.as_ref().map_or(true, |report| !report.complete));
+        let failed = reports
+            .iter()
+            .flatten()
+            .any(|report| report.highest >= Some(minimum));
+        let verdict = if incomplete {
+            "INCOMPLETE"
+        } else if failed {
             "FAIL"
+        } else {
+            "PASS"
         };
-
-        let mut output = format!("# Security Gate: {}\n\n", repo);
-        output.push_str(&format!("**Verdict**: {}\n", verdict));
-        output.push_str(&format!("**Threshold**: {}\n\n", threshold));
-        output.push_str(&scan);
-        output.push_str("\n---\n\n");
-        output.push_str(&injections);
+        let mut output = format!(
+            "# Security Gate: {repo}\n\n**Verdict**: {verdict}\n**Threshold**: {threshold}\n"
+        );
+        for report in reports {
+            output.push_str("\n---\n\n");
+            match report {
+                Ok(report) => output.push_str(&report.output),
+                Err(error) => output.push_str(&format!("Scan unavailable: {error}\n")),
+            }
+        }
         Ok(output)
     }
 
@@ -2505,6 +2744,62 @@ impl CodeIntelEngine {
         }
     }
 
+    fn search_stats(&self, repo: Option<&str>) -> crate::search::IndexStats {
+        use crate::search::IndexStats;
+        let mut total = IndexStats::default();
+        for index in project_indexes(&self.search_indexes, repo) {
+            let stats = index.stats();
+            total.total_documents += stats.total_documents;
+            total.total_terms += stats.total_terms;
+            total.avg_doc_length += stats.avg_doc_length * stats.total_documents as f64;
+            for (kind, count) in stats.doc_types {
+                *total.doc_types.entry(kind).or_default() += count;
+            }
+        }
+        total.avg_doc_length /= total.total_documents.max(1) as f64;
+        total
+    }
+
+    fn search_roots<'a>(&'a self, scope: Option<&'a str>) -> impl Iterator<Item = &'a PathBuf> {
+        self.repo_paths.iter().filter(move |root| {
+            let name = self.repo_key(root);
+            scope.is_none_or(|s| s == name) && self.repos.contains_key(&name)
+        })
+    }
+
+    fn import_resolver(
+        &self,
+        root: &Path,
+        exclude_tests: bool,
+    ) -> crate::incremental::SymbolResolver {
+        let mut resolver = crate::incremental::SymbolResolver::new();
+        self.for_each_indexed_file(root, |relative, content| {
+            let path = relative.to_string_lossy();
+            if !exclude_tests || !crate::security_rules::is_test_file(&path) {
+                resolver.register_imports(
+                    &root.join(relative),
+                    parse_imports_from_content(content, &path),
+                );
+            }
+        });
+        resolver
+    }
+
+    fn search_scope(&self, repo: Option<&str>) -> Result<Option<String>> {
+        repo.filter(|name| !name.is_empty())
+            .map(|name| {
+                let path = self.get_repo_path(name)?;
+                let root = self
+                    .repo_paths
+                    .iter()
+                    .filter(|r| path.starts_with(r))
+                    .max_by_key(|r| r.components().count())
+                    .ok_or_else(|| self.repo_not_found_error(name))?;
+                Ok(self.repo_key(root))
+            })
+            .transpose()
+    }
+
     /// Get status of the search index
     pub async fn get_index_status(&self, repo: Option<&str>) -> Result<String> {
         let mut output = String::new();
@@ -2538,12 +2833,17 @@ impl CodeIntelEngine {
                 "⏳ In Progress"
             }
         ));
+        if let Some(error) = init_status.get("last_error").and_then(|v| v.as_str()) {
+            output.push_str(&format!("- **Last initialization error**: {error}\n"));
+        }
         output.push_str(&format!(
             "- **Progress**: {}/{} repositories ({}%)\n\n",
             indexed_repos, total_repos, progress
         ));
 
-        let stats = self.search_index.stats();
+        let scope = self.search_scope(repo)?;
+        let repo = scope.as_deref();
+        let stats = self.search_stats(repo);
         output.push_str(&format!("**Total Documents**: {}\n", stats.total_documents));
         output.push_str(&format!("**Total Terms**: {}\n", stats.total_terms));
         output.push_str(&format!(
@@ -2579,7 +2879,7 @@ impl CodeIntelEngine {
         ));
         output.push_str(&format!(
             "- **Watch mode**: {}\n",
-            if self.options.watch_enabled {
+            if self.watch_enabled() {
                 "enabled"
             } else {
                 "disabled"
@@ -2607,8 +2907,11 @@ impl CodeIntelEngine {
             self.limits.max_index_files
         ));
         output.push_str(&format!(
-            "- **File cache**: {} / {}\n",
-            self.file_cache.len(),
+            "- **Cached source files**: {} (shared with search)\n",
+            stats.total_documents
+        ));
+        output.push_str(&format!(
+            "- **Legacy file cache limit**: {} (deprecated)\n",
             self.limits.max_cached_files
         ));
         output.push_str(&format!(
@@ -2674,6 +2977,8 @@ impl CodeIntelEngine {
     ) -> Result<String> {
         use crate::security_rules::is_test_file;
 
+        let scope = self.search_scope(repo)?;
+        let repo_name = scope.as_deref();
         // Build cache key from query parameters
         let cache_key = {
             let options = SearchOptions {
@@ -2681,7 +2986,11 @@ impl CodeIntelEngine {
                 max_results: Some(max_results),
                 exclude_tests,
             };
-            QueryCacheKey::code_search_with_options(repo, format!("semantic:{}", query), &options)
+            QueryCacheKey::code_search_with_options(
+                repo_name,
+                format!("semantic:{}", query),
+                &options,
+            )
         };
 
         // Check cache first
@@ -2693,26 +3002,23 @@ impl CodeIntelEngine {
 
         let exclude_tests = exclude_tests.unwrap_or(false); // Default false for search
 
-        // Validate repo if specified
-        let repo_name = if let Some(r) = repo {
-            if !r.is_empty() {
-                // Verify the repo exists
-                let _ = self.get_repo_path(r)?;
-                Some(r)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let results: Vec<_> = self
-            .search_index
-            .search(query, max_results * 2) // Get more results to filter
+        let mut results: Vec<_> = project_indexes(&self.search_indexes, repo_name)
             .into_iter()
-            .filter(|r| !exclude_tests || !is_test_file(&r.document.file_path))
-            .take(max_results)
+            .flat_map(|index| {
+                index
+                    .inner
+                    .read()
+                    .search_matching(query, max_results, |path| {
+                        !exclude_tests || !is_test_file(path)
+                    })
+            })
             .collect();
+        results.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.document.file_path.cmp(&b.document.file_path))
+        });
+        results.truncate(max_results);
 
         // Collect dependent files for smart invalidation
         let dependent_files: Vec<String> = results
@@ -2770,26 +3076,22 @@ impl CodeIntelEngine {
 
         let exclude_tests = exclude_tests.unwrap_or(false); // Default false for search
 
-        // Validate repo if specified
-        let repo_name = if let Some(r) = repo {
-            if !r.is_empty() {
-                // Verify the repo exists
-                let _ = self.get_repo_path(r)?;
-                Some(r)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let results: Vec<_> = self
-            .embedding_engine
-            .find_similar_code(query, max_results * 2) // Get more to filter
+        let scope = self.search_scope(repo)?;
+        let repo_name = scope.as_deref();
+        let mut results: Vec<_> = project_indexes(&self.embedding_engines, repo_name)
             .into_iter()
-            .filter(|r| !exclude_tests || !is_test_file(&r.document.file_path))
-            .take(max_results)
+            .flat_map(|index| {
+                index.find_similar_matching(query, max_results, |path| {
+                    !exclude_tests || !is_test_file(path)
+                })
+            })
             .collect();
+        results.sort_by(|a, b| {
+            b.similarity
+                .total_cmp(&a.similarity)
+                .then_with(|| a.document.id.cmp(&b.document.id))
+        });
+        results.truncate(max_results);
 
         let mut output = String::new();
         output.push_str(&format!("# Similar Code Search: `{}`\n\n", query));
@@ -2832,6 +3134,9 @@ impl CodeIntelEngine {
         max_results: usize,
     ) -> Result<String> {
         // First find the symbol to get its ID
+        let path = self.get_repo_path(repo)?;
+        let repo_key = self.repo_key(self.owning_root(&path).context("Unknown project")?);
+        let repo = repo_key.as_str();
         let symbols = self
             .symbols
             .get(repo)
@@ -2849,12 +3154,23 @@ impl CodeIntelEngine {
             })?;
 
         // Create symbol ID
-        let symbol_id = format!("{}::{}", symbol.file_path, symbol.name);
+        let ordinal = symbols
+            .iter()
+            .filter(|s| s.file_path == symbol.file_path)
+            .position(|s| std::ptr::eq(s, symbol))
+            .expect("symbol belongs to this project");
+        let symbol_id = symbol_document_id(symbol, ordinal);
 
         // Find similar code to this symbol
         let results = self
-            .embedding_engine
-            .find_similar_to_doc(&symbol_id, max_results);
+            .embedding_engines
+            .get(repo)
+            .ok_or_else(|| self.repo_not_found_error(repo))?
+            .find_similar_to_doc(&symbol_id, max_results.saturating_add(1))
+            .into_iter()
+            .filter(|r| r.document.id != symbol_id)
+            .take(max_results)
+            .collect::<Vec<_>>();
 
         let mut output = String::new();
         output.push_str(&format!("# Code Similar to Symbol: `{}`\n\n", symbol_name));
@@ -2865,11 +3181,6 @@ impl CodeIntelEngine {
         output.push_str(&format!("Found {} similar snippets\n\n", results.len()));
 
         for (i, result) in results.iter().enumerate() {
-            // Skip the symbol itself
-            if result.document.id == symbol_id {
-                continue;
-            }
-
             output.push_str(&format!(
                 "## {}. {} (similarity: {:.3})\n",
                 i + 1,
@@ -2911,7 +3222,7 @@ impl CodeIntelEngine {
         let cache_key = AnalysisCacheKey::with_discriminator(repo, "call_graph", function);
 
         // Compute repo hash for invalidation
-        let repo_hash = self.compute_repo_hash(repo);
+        let repo_hash = self.project_generation(repo).to_string();
 
         // Check cache first
         if self.options.cache_enabled {
@@ -3546,10 +3857,11 @@ impl CodeIntelEngine {
         };
 
         output.push_str(&format!("**Local Path**: `{}`\n\n", local_path.display()));
-        output.push_str("Repository cloned successfully. You can now index it with `reindex`.\n");
-
-        // Note: Full indexing would require adding this path to repo_paths and calling index_repo
-        // For now we just clone and return the path
+        output.push_str("Open a Narsil client with this local path as its `--repos` argument. ");
+        output.push_str(
+            "That client indexes the checkout and shares its project owner with other clients. ",
+        );
+        output.push_str("The checkout remains available after this session ends.\n");
 
         Ok(output)
     }
@@ -3969,72 +4281,24 @@ impl CodeIntelEngine {
         mode: &str,
         exclude_tests: Option<bool>,
     ) -> Result<String> {
-        use crate::chunking::AstChunker;
-        use crate::embeddings::EmbeddingEngine;
-        use crate::hybrid_search::create_hybrid_engine;
-        use crate::search::ConcurrentSearchIndex;
-        use crate::security_rules::is_test_file;
-        use std::sync::Arc;
-
-        let exclude_tests = exclude_tests.unwrap_or(false); // Default false for search
-
-        // Create search engines
-        let bm25_index = Arc::new(ConcurrentSearchIndex::new());
-        let tfidf_engine = Arc::new(EmbeddingEngine::new(1000));
-        let hybrid_engine = create_hybrid_engine(bm25_index.clone(), tfidf_engine.clone());
-        let chunker = AstChunker::new();
-
-        // Index all files from relevant repos
-        for repo_entry in self.repos.iter() {
-            let repo_name = repo_entry.key();
-            let repo_meta = repo_entry.value();
-
-            // Filter by repo if specified
-            if let Some(target_repo) = repo {
-                if repo_name != target_repo && !repo_meta.path.ends_with(target_repo) {
-                    continue;
-                }
+        let scope = self.search_scope(repo)?;
+        let mut results = Vec::new();
+        for root in self.search_roots(scope.as_deref()) {
+            let mut hits = self.with_project_chunks(root, |chunks| {
+                chunks.hybrid_search(query, max_results, mode, exclude_tests.unwrap_or(false))
+            })?;
+            for hit in &mut hits {
+                hit.file_path = root.join(&hit.file_path).display().to_string();
             }
-
-            let repo_path = &repo_meta.path;
-
-            for file_entry in self.file_cache.iter() {
-                let file_path = file_entry.key();
-                if !file_path.starts_with(repo_path) {
-                    continue;
-                }
-                // Skip test files if exclude_tests is enabled
-                if exclude_tests && is_test_file(&file_path.to_string_lossy()) {
-                    continue;
-                }
-
-                let content = file_entry.value();
-                let file_path_str = file_path.to_string_lossy().to_string();
-
-                // Chunk the file (catch panics from malformed UTF-8 boundaries)
-                let chunks = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    chunker.chunk_file(content, &file_path_str)
-                })) {
-                    Ok(chunks) => chunks,
-                    Err(_) => {
-                        tracing::warn!("Skipping file due to chunking error: {}", file_path_str);
-                        continue;
-                    }
-                };
-
-                // Index each chunk
-                for chunk in chunks {
-                    hybrid_engine.index_chunk(&chunk);
-                }
-            }
+            results.extend(hits);
         }
-
-        // Perform search based on mode
-        let results = match mode {
-            "bm25" => hybrid_engine.search_bm25(query, max_results),
-            "tfidf" => hybrid_engine.search_tfidf(query, max_results),
-            _ => hybrid_engine.search(query, max_results),
-        };
+        results.sort_unstable_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.file_path.cmp(&b.file_path))
+                .then(a.start_line.cmp(&b.start_line))
+        });
+        results.truncate(max_results);
 
         // Format results
         let mut output = String::new();
@@ -4090,13 +4354,8 @@ impl CodeIntelEngine {
         max_results: usize,
         exclude_tests: Option<bool>,
     ) -> Result<String> {
-        use crate::chunking::{AstChunker, ChunkType};
-        use crate::search::tokenize_code;
-        use crate::security_rules::is_test_file;
-
-        let exclude_tests = exclude_tests.unwrap_or(false); // Default false for search
-        let chunker = AstChunker::new();
-        let query_tokens: std::collections::HashSet<_> = tokenize_code(query).into_iter().collect();
+        use crate::chunking::ChunkType;
+        let query_tokens = crate::search::tokenize_code(query).into_iter().collect();
         let mut all_chunks = Vec::new();
 
         let target_type = chunk_type.and_then(|t| match t {
@@ -4108,70 +4367,23 @@ impl CodeIntelEngine {
             _ => None,
         });
 
-        // Collect chunks from relevant repos
-        for repo_entry in self.repos.iter() {
-            let repo_name = repo_entry.key();
-            let repo_meta = repo_entry.value();
-
-            // Filter by repo if specified
-            if let Some(target_repo) = repo {
-                if repo_name != target_repo && !repo_meta.path.ends_with(target_repo) {
-                    continue;
-                }
+        let scope = self.search_scope(repo)?;
+        for root in self.search_roots(scope.as_deref()) {
+            let mut hits = self.with_project_chunks(root, |chunks| {
+                chunks.search(
+                    &query_tokens,
+                    target_type,
+                    exclude_tests.unwrap_or(false),
+                    max_results,
+                )
+            })?;
+            for (chunk, _) in &mut hits {
+                chunk.file_path = root.join(&chunk.file_path).display().to_string();
+                chunk.id = root.join(&chunk.id).display().to_string();
             }
-
-            let repo_path = &repo_meta.path;
-
-            for file_entry in self.file_cache.iter() {
-                // Skip test files if exclude_tests is enabled
-                if exclude_tests && is_test_file(&file_entry.key().to_string_lossy()) {
-                    continue;
-                }
-                let file_path = file_entry.key();
-                if !file_path.starts_with(repo_path) {
-                    continue;
-                }
-
-                let content = file_entry.value();
-                let file_path_str = file_path.to_string_lossy().to_string();
-
-                let chunks = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    chunker.chunk_file(content, &file_path_str)
-                })) {
-                    Ok(chunks) => chunks,
-                    Err(_) => {
-                        tracing::warn!("Skipping file due to chunking error: {}", file_path_str);
-                        continue;
-                    }
-                };
-
-                for chunk in chunks {
-                    // Filter by type if specified
-                    if let Some(ref target) = target_type {
-                        if chunk.chunk_type != *target {
-                            continue;
-                        }
-                    }
-
-                    // Score the chunk
-                    let chunk_tokens: std::collections::HashSet<_> =
-                        tokenize_code(&chunk.content).into_iter().collect();
-                    let common = query_tokens.intersection(&chunk_tokens).count();
-                    let score = if query_tokens.is_empty() {
-                        0.0
-                    } else {
-                        common as f64 / query_tokens.len() as f64
-                    };
-
-                    if score > 0.0 {
-                        all_chunks.push((chunk, score));
-                    }
-                }
-            }
+            all_chunks.extend(hits);
         }
-
-        // Sort by score
-        all_chunks.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        all_chunks.sort_unstable_by(|(a, n), (b, m)| m.total_cmp(n).then_with(|| a.id.cmp(&b.id)));
         all_chunks.truncate(max_results);
 
         // Format results
@@ -4302,43 +4514,9 @@ impl CodeIntelEngine {
 
     /// Get statistics about code chunks in a repository
     pub async fn get_chunk_stats(&self, repo: &str) -> Result<String> {
-        use crate::chunking::{AstChunker, ChunkingStats};
-
-        let repo_meta = self
-            .repos
-            .get(repo)
-            .ok_or_else(|| anyhow!("Repository '{}' not found", repo))?;
-
-        let repo_path = repo_meta.path.clone();
-        drop(repo_meta); // Release the lock
-
-        let chunker = AstChunker::new();
-        let mut all_chunks = Vec::new();
-        let mut file_count = 0;
-
-        for file_entry in self.file_cache.iter() {
-            let file_path = file_entry.key();
-            if !file_path.starts_with(&repo_path) {
-                continue;
-            }
-
-            file_count += 1;
-            let content = file_entry.value();
-            let file_path_str = file_path.to_string_lossy().to_string();
-
-            let chunks = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                chunker.chunk_file(content, &file_path_str)
-            })) {
-                Ok(chunks) => chunks,
-                Err(_) => {
-                    tracing::warn!("Skipping file due to chunking error: {}", file_path_str);
-                    continue;
-                }
-            };
-            all_chunks.extend(chunks);
-        }
-
-        let stats = ChunkingStats::from_chunks(&all_chunks);
+        let repo_path = self.get_repo_path(repo)?;
+        let root = self.owning_root(&repo_path).context("Unknown project")?;
+        let (file_count, stats) = self.with_project_chunks(root, |chunks| chunks.stats())?;
 
         let mut output = String::new();
         output.push_str(&format!("# Chunk Statistics: `{}`\n\n", repo));
@@ -4375,26 +4553,27 @@ impl CodeIntelEngine {
 
     /// Get statistics about the embedding index
     pub async fn get_embedding_stats(&self) -> Result<String> {
-        let (tfidf_stats, doc_count) = self.embedding_engine.stats();
-        let search_stats = self.search_index.stats();
+        let mut doc_count = 0;
+        let mut total_docs = 0;
+        let mut vocab_size = 0;
+        let mut dimension = 0;
+        for engine in self.embedding_engines.iter() {
+            let (stats, count) = engine.stats();
+            doc_count += count;
+            total_docs += stats.total_docs;
+            vocab_size += stats.vocab_size;
+            dimension = stats.dimension;
+        }
+        let search_stats = self.search_stats(None);
 
         let mut output = String::new();
         output.push_str("# Embedding & Search Index Statistics\n\n");
 
         output.push_str("## TF-IDF Embeddings\n\n");
         output.push_str(&format!("- **Documents indexed**: {}\n", doc_count));
-        output.push_str(&format!(
-            "- **Total docs in IDF**: {}\n",
-            tfidf_stats.total_docs
-        ));
-        output.push_str(&format!(
-            "- **Vocabulary size**: {}\n",
-            tfidf_stats.vocab_size
-        ));
-        output.push_str(&format!(
-            "- **Embedding dimension**: {}\n",
-            tfidf_stats.dimension
-        ));
+        output.push_str(&format!("- **Total docs in IDF**: {}\n", total_docs));
+        output.push_str(&format!("- **Vocabulary size**: {}\n", vocab_size));
+        output.push_str(&format!("- **Embedding dimension**: {}\n", dimension));
 
         output.push_str("\n## BM25 Search Index\n\n");
         output.push_str(&format!(
@@ -4430,65 +4609,27 @@ impl CodeIntelEngine {
         exclude_tests: Option<bool>,
         vuln_types: &[String],
     ) -> Result<String> {
-        use crate::security_rules::{
-            is_security_exemplar_file, is_test_file, strip_inline_test_code,
-        };
+        Ok(self
+            .injection_report(repo_name, path, exclude_tests, vuln_types)?
+            .output)
+    }
 
-        let repo_path = self.get_repo_path(repo_name)?;
-        let exclude_tests = exclude_tests.unwrap_or(true);
-
-        let mut all_results: Vec<crate::taint::TaintAnalysisResult> = Vec::new();
-        let include_all = vuln_types.contains(&"all".to_string()) || vuln_types.is_empty();
-
-        // Get files to analyze - supports both file and directory paths
-        // Always exclude security exemplar files (rule definitions) to avoid false positives
-        let files_to_analyze: Vec<std::path::PathBuf> = self
-            .file_cache
-            .iter()
-            .filter(|entry| entry.key().starts_with(&repo_path))
-            .filter(|entry| {
-                if let Some(specific_path) = path {
-                    // Support both file and directory paths by checking if path matches
-                    let entry_path = entry.key().to_string_lossy();
-                    entry_path.contains(specific_path)
-                } else {
-                    true
-                }
-            })
-            .filter(|entry| !exclude_tests || !is_test_file(&entry.key().to_string_lossy()))
-            .filter(|entry| !is_security_exemplar_file(&entry.key().to_string_lossy()))
-            .filter(|entry| {
-                let path_str = entry.key().to_string_lossy();
-                path_str.ends_with(".py")
-                    || path_str.ends_with(".js")
-                    || path_str.ends_with(".ts")
-                    || path_str.ends_with(".tsx")
-                    || path_str.ends_with(".go")
-                    || path_str.ends_with(".rs")
-                    || path_str.ends_with(".php")
-                    || path_str.ends_with(".java")
-                    || path_str.ends_with(".rb")
-                    || path_str.ends_with(".c")
-                    || path_str.ends_with(".cpp")
-                    || path_str.ends_with(".cs")
-                    || path_str.ends_with(".kt")
-            })
-            .map(|entry| entry.key().clone())
-            .collect();
-
-        for file_path in &files_to_analyze {
-            if let Some(content_entry) = self.file_cache.get(file_path) {
-                let content = content_entry.value();
-                let file_str = file_path.to_string_lossy();
-                let scan_content = if exclude_tests {
-                    strip_inline_test_code(&file_str, content)
-                } else {
-                    std::borrow::Cow::Borrowed(content.as_str())
-                };
-                let result = crate::taint::analyze_code(scan_content.as_ref(), &file_str);
-                all_results.push(result);
-            }
-        }
+    fn injection_report(
+        &self,
+        repo_name: &str,
+        path: Option<&str>,
+        exclude_tests: Option<bool>,
+        vuln_types: &[String],
+    ) -> Result<ScanReport> {
+        let mut all_results = Vec::new();
+        let include_all = vuln_types.iter().any(|kind| kind == "all") || vuln_types.is_empty();
+        let (files_analyzed, coverage) = self.visit_security_sources(
+            repo_name,
+            path,
+            exclude_tests.unwrap_or(true),
+            is_taint_scannable,
+            |file, content| all_results.push(crate::taint::analyze_code(content, file)),
+        )?;
 
         // Filter and aggregate results
         let mut output = String::new();
@@ -4527,6 +4668,10 @@ impl CodeIntelEngine {
                 .then_with(|| b.confidence.cmp(&a.confidence))
         });
 
+        let highest = all_vulns
+            .iter()
+            .map(|v| v.severity.unwrap_or(crate::taint::Severity::Low))
+            .max();
         let total_vulns = all_vulns.len();
 
         // Apply pagination to prevent overwhelming responses
@@ -4554,10 +4699,7 @@ impl CodeIntelEngine {
 
         // Summary
         output.push_str("## Summary\n\n");
-        output.push_str(&format!(
-            "- **Files Analyzed**: {}\n",
-            files_to_analyze.len()
-        ));
+        output.push_str(&format!("- **Files Analyzed**: {}\n", files_analyzed));
         output.push_str(&format!("- **Vulnerabilities Found**: {}\n", total_vulns));
 
         if total_vulns > MAX_FINDINGS_PER_REQUEST {
@@ -4569,9 +4711,14 @@ impl CodeIntelEngine {
         }
         output.push('\n');
 
+        output.push_str(&coverage);
         if total_vulns == 0 {
             output.push_str("No injection vulnerabilities detected.\n");
-            return Ok(output);
+            return Ok(ScanReport {
+                output,
+                highest,
+                complete: coverage.is_empty(),
+            });
         }
 
         // By type breakdown
@@ -4608,7 +4755,11 @@ impl CodeIntelEngine {
             }
         }
 
-        Ok(output)
+        Ok(ScanReport {
+            output,
+            highest,
+            complete: coverage.is_empty(),
+        })
     }
 
     /// Trace taint flow from a specific source location
@@ -4616,11 +4767,8 @@ impl CodeIntelEngine {
         let repo_path = self.get_repo_path(repo_name)?;
         let full_path = validate_path(&repo_path, path)?;
 
-        let content = self
-            .file_cache
-            .get(&full_path)
-            .map(|entry| entry.value().clone())
-            .ok_or_else(|| anyhow!("File not found: {}", path))?;
+        let content = std::fs::read_to_string(&full_path)
+            .with_context(|| format!("Could not read source: {path}"))?;
 
         let result = crate::taint::analyze_code(&content, path);
 
@@ -4677,63 +4825,15 @@ impl CodeIntelEngine {
         exclude_tests: Option<bool>,
         source_types: &[String],
     ) -> Result<String> {
-        use crate::security_rules::{
-            is_security_exemplar_file, is_test_file, strip_inline_test_code,
-        };
-
-        let repo_path = self.get_repo_path(repo_name)?;
-        let exclude_tests = exclude_tests.unwrap_or(true);
-        let include_all = source_types.contains(&"all".to_string()) || source_types.is_empty();
-
-        let mut all_sources: Vec<crate::taint::TaintSource> = Vec::new();
-
-        // Get files to analyze - supports both file and directory paths
-        // Always exclude security exemplar files (rule definitions) to avoid false positives
-        let files_to_analyze: Vec<std::path::PathBuf> = self
-            .file_cache
-            .iter()
-            .filter(|entry| entry.key().starts_with(&repo_path))
-            .filter(|entry| {
-                if let Some(specific_path) = path {
-                    // Support both file and directory paths by checking if path matches
-                    let entry_path = entry.key().to_string_lossy();
-                    entry_path.contains(specific_path)
-                } else {
-                    true
-                }
-            })
-            .filter(|entry| !exclude_tests || !is_test_file(&entry.key().to_string_lossy()))
-            .filter(|entry| !is_security_exemplar_file(&entry.key().to_string_lossy()))
-            .filter(|entry| {
-                let path_str = entry.key().to_string_lossy();
-                path_str.ends_with(".py")
-                    || path_str.ends_with(".js")
-                    || path_str.ends_with(".ts")
-                    || path_str.ends_with(".tsx")
-                    || path_str.ends_with(".go")
-                    || path_str.ends_with(".rs")
-                    || path_str.ends_with(".php")
-                    || path_str.ends_with(".java")
-                    || path_str.ends_with(".rb")
-                    || path_str.ends_with(".c")
-                    || path_str.ends_with(".cpp")
-                    || path_str.ends_with(".cs")
-                    || path_str.ends_with(".kt")
-            })
-            .map(|entry| entry.key().clone())
-            .collect();
-
-        for file_path in &files_to_analyze {
-            if let Some(content_entry) = self.file_cache.get(file_path) {
-                let content = content_entry.value();
-                let file_str = file_path.to_string_lossy();
-                let scan_content = if exclude_tests {
-                    strip_inline_test_code(&file_str, content)
-                } else {
-                    std::borrow::Cow::Borrowed(content.as_str())
-                };
-                let result = crate::taint::analyze_code(scan_content.as_ref(), &file_str);
-
+        let include_all = source_types.iter().any(|kind| kind == "all") || source_types.is_empty();
+        let mut all_sources = Vec::new();
+        let (_, coverage) = self.visit_security_sources(
+            repo_name,
+            path,
+            exclude_tests.unwrap_or(true),
+            is_taint_scannable,
+            |file, content| {
+                let result = crate::taint::analyze_code(content, file);
                 for source in result.sources {
                     // Filter by type
                     let type_match = match &source.kind {
@@ -4759,9 +4859,8 @@ impl CodeIntelEngine {
                         all_sources.push(source);
                     }
                 }
-            }
-        }
-
+            },
+        )?;
         let mut output = String::new();
         output.push_str(&format!("# Taint Sources: {}\n\n", repo_name));
         output.push_str(&format!(
@@ -4769,6 +4868,7 @@ impl CodeIntelEngine {
             all_sources.len()
         ));
 
+        output.push_str(&coverage);
         if all_sources.is_empty() {
             output.push_str("No taint sources found matching the criteria.\n");
             return Ok(output);
@@ -4808,11 +4908,6 @@ impl CodeIntelEngine {
         repo_name: &str,
         exclude_tests: Option<bool>,
     ) -> Result<String> {
-        use crate::security_rules::{
-            is_security_exemplar_file, is_test_file, strip_inline_test_code,
-        };
-
-        let repo_path = self.get_repo_path(repo_name)?;
         let exclude_tests = exclude_tests.unwrap_or(true);
 
         // Build cache key with discriminator for exclude_tests option
@@ -4823,7 +4918,7 @@ impl CodeIntelEngine {
         );
 
         // Compute repo hash for invalidation
-        let repo_hash = self.compute_repo_hash(repo_name);
+        let repo_hash = self.project_generation(repo_name).to_string();
 
         // Check cache first
         if self.options.cache_enabled {
@@ -4835,7 +4930,6 @@ impl CodeIntelEngine {
             }
         }
 
-        let mut total_files = 0;
         let mut total_sources = 0;
         let mut total_sinks = 0;
         let mut total_vulns = 0;
@@ -4846,63 +4940,44 @@ impl CodeIntelEngine {
         let mut vuln_by_type: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
 
-        // Analyze all supported files
-        // Always exclude security exemplar files (rule definitions) to avoid false positives
-        let files: Vec<(std::path::PathBuf, Arc<String>)> = self
-            .file_cache
-            .iter()
-            .filter(|entry| entry.key().starts_with(&repo_path))
-            .filter(|entry| !exclude_tests || !is_test_file(&entry.key().to_string_lossy()))
-            .filter(|entry| !is_security_exemplar_file(&entry.key().to_string_lossy()))
-            .filter(|entry| {
-                let path_str = entry.key().to_string_lossy();
-                path_str.ends_with(".py")
-                    || path_str.ends_with(".js")
-                    || path_str.ends_with(".ts")
-                    || path_str.ends_with(".tsx")
-                    || path_str.ends_with(".go")
-                    || path_str.ends_with(".rs")
-            })
-            .map(|entry| (entry.key().clone(), entry.value().clone()))
-            .collect();
+        let (total_files, coverage) = self.visit_security_sources(
+            repo_name,
+            None,
+            exclude_tests,
+            is_taint_scannable,
+            |file, content| {
+                let result = crate::taint::analyze_code(content, file);
+                total_sources += result.sources.len();
+                total_sinks += result.sinks.len();
 
-        for (file_path, content) in &files {
-            total_files += 1;
-            let file_str = file_path.to_string_lossy();
-            let scan_content = if exclude_tests {
-                strip_inline_test_code(&file_str, content)
-            } else {
-                std::borrow::Cow::Borrowed(content.as_str())
-            };
-            let result = crate::taint::analyze_code(scan_content.as_ref(), &file_str);
+                for flow in &result.flows {
+                    if flow.is_sanitized {
+                        total_sanitized += 1;
+                    } else if flow.vulnerability.is_some() {
+                        total_vulns += 1;
 
-            total_sources += result.sources.len();
-            total_sinks += result.sinks.len();
+                        if let Some(sev) = flow.severity {
+                            *vuln_by_severity.entry(sev).or_insert(0) += 1;
+                        }
 
-            for flow in &result.flows {
-                if flow.is_sanitized {
-                    total_sanitized += 1;
-                } else if flow.vulnerability.is_some() {
-                    total_vulns += 1;
-
-                    if let Some(sev) = flow.severity {
-                        *vuln_by_severity.entry(sev).or_insert(0) += 1;
-                    }
-
-                    if let Some(ref vuln_kind) = flow.vulnerability {
-                        *vuln_by_type
-                            .entry(vuln_kind.display_name().to_string())
-                            .or_insert(0) += 1;
+                        if let Some(ref vuln_kind) = flow.vulnerability {
+                            *vuln_by_type
+                                .entry(vuln_kind.display_name().to_string())
+                                .or_insert(0) += 1;
+                        }
                     }
                 }
-            }
-        }
+            },
+        )?;
 
         let mut output = String::new();
         output.push_str(&format!("# Security Summary: {}\n\n", repo_name));
 
+        output.push_str(&coverage);
         // Risk assessment
-        let risk_level = if vuln_by_severity
+        let risk_level = if !coverage.is_empty() {
+            "INCOMPLETE"
+        } else if vuln_by_severity
             .get(&crate::taint::Severity::Critical)
             .unwrap_or(&0)
             > &0
@@ -4982,11 +5057,11 @@ impl CodeIntelEngine {
             }
         } else {
             output.push_str("## No vulnerabilities detected\n\n");
-            output.push_str("The codebase appears secure based on the taint analysis.\n");
+            output.push_str("Taint analysis found no vulnerabilities in the scanned sources.\n");
         }
 
         // Cache the result for future requests
-        if self.options.cache_enabled {
+        if self.options.cache_enabled && coverage.is_empty() {
             self.analysis_cache
                 .insert_with_hash(cache_key, output.clone(), Some(repo_hash));
         }
@@ -5009,20 +5084,15 @@ impl CodeIntelEngine {
         repo_name: &str,
         opts: SecurityScanOptions<'_>,
     ) -> Result<String> {
-        use crate::security_rules::{
-            is_security_exemplar_file, is_test_file, strip_inline_test_code, SecurityRulesEngine,
-        };
-
-        let path = opts.path;
-        let severity_threshold = opts.severity_threshold;
-        let ruleset = opts.ruleset;
-        let max_findings = opts.max_findings;
-        let offset = opts.offset;
-
-        let repo_path = self.get_repo_path(repo_name)?;
-        let exclude_tests = opts.exclude_tests.unwrap_or(true);
-        let min_severity = parse_severity_threshold(severity_threshold);
-
+        let SecurityScanOptions {
+            path,
+            severity_threshold,
+            ruleset,
+            max_findings,
+            offset,
+            exclude_tests,
+        } = opts;
+        let exclude_tests = exclude_tests.unwrap_or(true);
         // Only cache when no pagination is used
         let use_cache = self.options.cache_enabled && offset.is_none() && max_findings.is_none();
 
@@ -5042,7 +5112,7 @@ impl CodeIntelEngine {
 
         // Compute repo hash for invalidation
         let repo_hash = if use_cache {
-            Some(self.compute_repo_hash(repo_name))
+            Some(self.project_generation(repo_name).to_string())
         } else {
             None
         };
@@ -5054,46 +5124,118 @@ impl CodeIntelEngine {
             }
         }
 
-        let engine = SecurityRulesEngine::new();
+        let report = self.security_report(repo_name, &opts)?;
+        if report.complete {
+            if let (Some(key), Some(hash)) = (cache_key, repo_hash) {
+                self.analysis_cache
+                    .insert_with_hash(key, report.output.clone(), Some(hash));
+            }
+        }
+        Ok(report.output)
+    }
 
-        // Collect files to scan with combined filters
-        // Always exclude security exemplar files (rule definitions) to avoid false positives
-        let files: Vec<_> = self
-            .file_cache
-            .iter()
-            .filter(|e| e.key().starts_with(&repo_path))
-            .filter(|e| path.is_none_or(|p| e.key().to_string_lossy().contains(p)))
-            .filter(|e| !exclude_tests || !is_test_file(&e.key().to_string_lossy()))
-            .filter(|e| !is_security_exemplar_file(&e.key().to_string_lossy()))
-            .filter(|e| is_security_scannable(&e.key().to_string_lossy()))
-            .map(|e| (e.key().clone(), e.value().clone()))
-            .collect();
-
-        // Parse ruleset tags
-        let ruleset_tags: Option<Vec<&str>> =
-            ruleset.map(|r| r.split(',').map(str::trim).collect());
-
-        // Scan all files and filter by severity
-        let mut findings: Vec<_> = files
-            .iter()
-            .flat_map(|(file_path, content)| {
-                let file_str = file_path.to_string_lossy();
-                let lang = detect_language_from_path(&file_str);
-                let scan_content = if exclude_tests {
-                    strip_inline_test_code(&file_str, content)
+    fn visit_security_sources(
+        &self,
+        repo: &str,
+        path: Option<&str>,
+        exclude_tests: bool,
+        eligible: fn(&str) -> bool,
+        mut visit: impl FnMut(&str, &str),
+    ) -> Result<(usize, String)> {
+        use crate::security_rules::{
+            is_security_exemplar_file, is_test_file, strip_inline_test_code,
+        };
+        let root = self.get_repo_path(repo)?;
+        let key = self.repo_key(&root);
+        let metadata = self
+            .repos
+            .get(&key)
+            .ok_or_else(|| anyhow!("Project has no published index: {repo}"))?;
+        let filter = path
+            .map(Path::new)
+            .map(|p| p.strip_prefix(&root).unwrap_or(p));
+        let in_scope = |relative: &Path, file: &str| {
+            eligible(file)
+                && filter.is_none_or(|filter| relative.starts_with(filter))
+                && !(exclude_tests && is_test_file(file))
+                && !is_security_exemplar_file(file)
+        };
+        let mut coverage = String::new();
+        if metadata.truncated {
+            coverage.push_str("Coverage incomplete: indexed-file limit reached.\n");
+        }
+        if let Some(error) = &metadata.last_refresh_error {
+            coverage.push_str(&format!(
+                "Coverage incomplete: last refresh failed: {error}\n"
+            ));
+        }
+        for path in &metadata.skipped_files {
+            let file = path.to_string_lossy().replace('\\', "/");
+            if in_scope(path, &file) {
+                coverage.push_str(&format!(
+                    "Coverage incomplete: could not index source `{file}`.\n"
+                ));
+            }
+        }
+        drop(metadata);
+        let mut count = 0;
+        self.for_each_indexed_file(&root, |relative, content| {
+            let file = relative.to_string_lossy().replace('\\', "/");
+            if in_scope(relative, &file) {
+                count += 1;
+                let source = if exclude_tests {
+                    strip_inline_test_code(&file, content)
                 } else {
-                    std::borrow::Cow::Borrowed(content.as_str())
+                    std::borrow::Cow::Borrowed(content)
                 };
-                match &ruleset_tags {
-                    Some(tags) => {
-                        engine.scan_with_tags(scan_content.as_ref(), &file_str, &lang, tags)
-                    }
-                    None => engine.scan(scan_content.as_ref(), &file_str, &lang),
-                }
-            })
-            .filter(|f| f.severity >= min_severity)
-            .collect();
+                visit(&file, &source);
+            }
+        });
+        if count == 0 {
+            coverage.push_str(
+                "Coverage incomplete: no eligible source files in the requested scope.\n",
+            );
+        }
+        Ok((count, coverage))
+    }
 
+    fn security_language(&self, file: &str) -> &str {
+        match self.parser.language_for_path(Path::new(file)) {
+            Some("tsx") => "typescript",
+            Some(language) => language,
+            None => "unknown",
+        }
+    }
+
+    fn security_report(
+        &self,
+        repo_name: &str,
+        opts: &SecurityScanOptions<'_>,
+    ) -> Result<ScanReport> {
+        let exclude_tests = opts.exclude_tests.unwrap_or(true);
+        let min_severity = parse_severity_threshold(opts.severity_threshold);
+        let ruleset_tags: Option<Vec<&str>> =
+            opts.ruleset.map(|s| s.split(',').map(str::trim).collect());
+        let mut findings = Vec::new();
+        let (file_count, coverage) = self.visit_security_sources(
+            repo_name,
+            opts.path,
+            exclude_tests,
+            |_| true,
+            |file, content| {
+                let language = self.security_language(file);
+                let matches = match &ruleset_tags {
+                    Some(tags) => self
+                        .security_engine
+                        .scan_with_tags(content, file, language, tags),
+                    None => self.security_engine.scan(content, file, language),
+                };
+                findings.extend(matches.into_iter().filter(|f| f.severity >= min_severity));
+            },
+        )?;
+        let highest = findings.iter().map(|f| f.severity).max();
+        let offset = opts.offset;
+        let max_findings = opts.max_findings;
         findings.sort_by_key(|finding| std::cmp::Reverse(finding.severity));
 
         // Phase C2: Apply pagination (offset and limit)
@@ -5102,7 +5244,7 @@ impl CodeIntelEngine {
         let findings = if offset > 0 || max_findings.is_some() {
             let start = offset.min(findings.len());
             let end = match max_findings {
-                Some(limit) => (start + limit).min(findings.len()),
+                Some(limit) => start.saturating_add(limit).min(findings.len()),
                 None => findings.len(),
             };
             findings[start..end].to_vec()
@@ -5113,7 +5255,7 @@ impl CodeIntelEngine {
 
         // Build output
         let mut output = format!("# Security Scan: {}\n\n", repo_name);
-        output.push_str(&format!("**Files Scanned**: {}\n", files.len()));
+        output.push_str(&format!("**Files Scanned**: {}\n", file_count));
         output.push_str(&format!(
             "**Test Files**: {}\n",
             if exclude_tests {
@@ -5160,13 +5302,12 @@ impl CodeIntelEngine {
             }
         }
 
-        // Cache the result (only for non-paginated requests)
-        if let (Some(key), Some(hash)) = (cache_key, repo_hash) {
-            self.analysis_cache
-                .insert_with_hash(key, output.clone(), Some(hash));
-        }
-
-        Ok(output)
+        output.push_str(&coverage);
+        Ok(ScanReport {
+            output,
+            highest,
+            complete: coverage.is_empty(),
+        })
     }
 
     /// Scan for OWASP Top 10 vulnerabilities
@@ -5176,47 +5317,24 @@ impl CodeIntelEngine {
         path: Option<&str>,
         exclude_tests: Option<bool>,
     ) -> Result<String> {
-        use crate::security_rules::{
-            is_security_exemplar_file, is_test_file, strip_inline_test_code, SecurityRulesEngine,
-        };
-
-        let repo_path = self.get_repo_path(repo_name)?;
-        let engine = SecurityRulesEngine::new();
-        let exclude_tests = exclude_tests.unwrap_or(true);
-
-        // Always exclude security exemplar files (rule definitions) to avoid false positives
-        let files: Vec<_> = self
-            .file_cache
-            .iter()
-            .filter(|e| e.key().starts_with(&repo_path))
-            .filter(|e| path.is_none_or(|p| e.key().to_string_lossy().contains(p)))
-            .filter(|e| !exclude_tests || !is_test_file(&e.key().to_string_lossy()))
-            .filter(|e| !is_security_exemplar_file(&e.key().to_string_lossy()))
-            .filter(|e| is_security_scannable(&e.key().to_string_lossy()))
-            .map(|e| (e.key().clone(), e.value().clone()))
-            .collect();
-
-        let mut findings: Vec<_> = files
-            .iter()
-            .flat_map(|(file_path, content)| {
-                let file_str = file_path.to_string_lossy();
-                let scan_content = if exclude_tests {
-                    strip_inline_test_code(&file_str, content)
-                } else {
-                    std::borrow::Cow::Borrowed(content.as_str())
-                };
-                engine.scan_owasp_top10(
-                    scan_content.as_ref(),
-                    &file_str,
-                    &detect_language_from_path(&file_str),
-                )
-            })
-            .collect();
-
+        let mut findings = Vec::new();
+        let (file_count, coverage) = self.visit_security_sources(
+            repo_name,
+            path,
+            exclude_tests.unwrap_or(true),
+            |_| true,
+            |file, content| {
+                findings.extend(self.security_engine.scan_owasp_top10(
+                    content,
+                    file,
+                    self.security_language(file),
+                ));
+            },
+        )?;
         findings.sort_by_key(|finding| std::cmp::Reverse(finding.severity));
 
         let mut output = format!("# OWASP Top 10 2021 Scan: {}\n\n", repo_name);
-        output.push_str(&format!("**Files Scanned**: {}\n", files.len()));
+        output.push_str(&format!("**Files Scanned**: {}\n", file_count));
         output.push_str(&format!("**Findings**: {}\n\n", findings.len()));
 
         if findings.is_empty() {
@@ -5229,6 +5347,7 @@ impl CodeIntelEngine {
             ));
         }
 
+        output.push_str(&coverage);
         Ok(output)
     }
 
@@ -5239,47 +5358,24 @@ impl CodeIntelEngine {
         path: Option<&str>,
         exclude_tests: Option<bool>,
     ) -> Result<String> {
-        use crate::security_rules::{
-            is_security_exemplar_file, is_test_file, strip_inline_test_code, SecurityRulesEngine,
-        };
-
-        let repo_path = self.get_repo_path(repo_name)?;
-        let engine = SecurityRulesEngine::new();
-        let exclude_tests = exclude_tests.unwrap_or(true);
-
-        // Always exclude security exemplar files (rule definitions) to avoid false positives
-        let files: Vec<_> = self
-            .file_cache
-            .iter()
-            .filter(|e| e.key().starts_with(&repo_path))
-            .filter(|e| path.is_none_or(|p| e.key().to_string_lossy().contains(p)))
-            .filter(|e| !exclude_tests || !is_test_file(&e.key().to_string_lossy()))
-            .filter(|e| !is_security_exemplar_file(&e.key().to_string_lossy()))
-            .filter(|e| is_security_scannable(&e.key().to_string_lossy()))
-            .map(|e| (e.key().clone(), e.value().clone()))
-            .collect();
-
-        let mut findings: Vec<_> = files
-            .iter()
-            .flat_map(|(file_path, content)| {
-                let file_str = file_path.to_string_lossy();
-                let scan_content = if exclude_tests {
-                    strip_inline_test_code(&file_str, content)
-                } else {
-                    std::borrow::Cow::Borrowed(content.as_str())
-                };
-                engine.scan_cwe_top25(
-                    scan_content.as_ref(),
-                    &file_str,
-                    &detect_language_from_path(&file_str),
-                )
-            })
-            .collect();
-
+        let mut findings = Vec::new();
+        let (file_count, coverage) = self.visit_security_sources(
+            repo_name,
+            path,
+            exclude_tests.unwrap_or(true),
+            |_| true,
+            |file, content| {
+                findings.extend(self.security_engine.scan_cwe_top25(
+                    content,
+                    file,
+                    self.security_language(file),
+                ));
+            },
+        )?;
         findings.sort_by_key(|finding| std::cmp::Reverse(finding.severity));
 
         let mut output = format!("# CWE Top 25 Scan: {}\n\n", repo_name);
-        output.push_str(&format!("**Files Scanned**: {}\n", files.len()));
+        output.push_str(&format!("**Files Scanned**: {}\n", file_count));
         output.push_str(&format!("**Findings**: {}\n\n", findings.len()));
 
         if findings.is_empty() {
@@ -5292,6 +5388,7 @@ impl CodeIntelEngine {
             ));
         }
 
+        output.push_str(&coverage);
         Ok(output)
     }
 
@@ -5301,9 +5398,7 @@ impl CodeIntelEngine {
         rule_id: Option<&str>,
         cwe: Option<&str>,
     ) -> Result<String> {
-        use crate::security_rules::SecurityRulesEngine;
-
-        let engine = SecurityRulesEngine::new();
+        let engine = &self.security_engine;
         let mut output = String::new();
 
         // Look up by rule ID first
@@ -5409,18 +5504,13 @@ impl CodeIntelEngine {
         line: usize,
         rule_id: Option<&str>,
     ) -> Result<String> {
-        use crate::security_rules::SecurityRulesEngine;
-
         let repo_path = self.get_repo_path(repo_name)?;
         let full_path = validate_path(&repo_path, path)?;
-        let engine = SecurityRulesEngine::new();
+        let engine = &self.security_engine;
 
         // Get file content
-        let content = self
-            .file_cache
-            .get(&full_path)
-            .map(|entry| entry.value().clone())
-            .ok_or_else(|| anyhow!("File not found: {}", path))?;
+        let content = std::fs::read_to_string(&full_path)
+            .with_context(|| format!("Could not read source: {path}"))?;
 
         let file_str = full_path.to_string_lossy();
         let lang = detect_language_from_path(&file_str);
@@ -5590,10 +5680,12 @@ impl CodeIntelEngine {
             _ => VulnSeverity::Low,
         };
 
-        let deps = match analyzer.parse_dependencies(&repo_path) {
-            Ok(d) => d,
-            Err(e) => return Err(anyhow!("Failed to parse dependencies: {}", e)),
-        };
+        let limits = self.limits;
+        let inventory = tokio::task::spawn_blocking(move || {
+            crate::supply_chain::osv::project_inventory(&repo_path, limits)
+        })
+        .await??;
+        let deps = inventory.deps;
 
         // Filter dev dependencies if needed
         let deps: Vec<_> = if include_dev {
@@ -5602,12 +5694,22 @@ impl CodeIntelEngine {
             deps.into_iter().filter(|d| !d.dev_dependency).collect()
         };
 
-        let vulns = analyzer.check_vulnerabilities(&deps);
+        let mut scan = analyzer.check_advisories(&deps).await?;
+        scan.skipped.extend(inventory.gaps);
+        let queried = scan.queried;
+        let coverage = scan.coverage();
+        let vulns = scan.findings;
 
         // Filter by severity
         let vulns: Vec<_> = vulns
             .into_iter()
-            .filter(|v| v.risk_level >= min_severity)
+            .filter_map(|mut finding| {
+                finding
+                    .vulnerabilities
+                    .retain(|v| v.severity >= min_severity || v.severity == VulnSeverity::Unknown);
+                finding.risk_level = finding.vulnerabilities.iter().map(|v| v.severity).max()?;
+                Some(finding)
+            })
             .collect();
 
         let mut output = String::new();
@@ -5615,12 +5717,16 @@ impl CodeIntelEngine {
             "# Dependency Vulnerability Scan: {}\n\n",
             repo_name
         ));
-        output.push_str(&format!("**Dependencies Scanned**: {}\n", deps.len()));
+        output.push_str(&coverage);
         output.push_str(&format!("**Vulnerable Dependencies**: {}\n", vulns.len()));
         output.push_str(&format!("**Severity Threshold**: {:?}\n\n", min_severity));
 
-        if vulns.is_empty() {
-            output.push_str("No vulnerable dependencies found above the severity threshold.\n");
+        if queried == 0 {
+            output.push_str("No exact package versions were checked.\n");
+        } else if vulns.is_empty() {
+            output.push_str(
+                "No advisories at or above the severity threshold for the checked versions.\n",
+            );
         } else {
             // Group by severity
             let critical: Vec<_> = vulns
@@ -5640,6 +5746,13 @@ impl CodeIntelEngine {
                 .filter(|v| v.risk_level == VulnSeverity::Low)
                 .collect();
 
+            for finding in vulns
+                .iter()
+                .filter(|v| v.risk_level == VulnSeverity::Unknown)
+            {
+                output.push_str("## Unrated advisory\n");
+                output.push_str(&format_vuln_finding(finding));
+            }
             if !critical.is_empty() {
                 output.push_str(&format!("## 🔴 Critical ({})\n\n", critical.len()));
                 for v in &critical {
@@ -5810,10 +5923,12 @@ impl CodeIntelEngine {
         let repo_path = self.get_repo_path(repo_name)?;
         let analyzer = SupplyChainAnalyzer::new();
 
-        let deps = match analyzer.parse_dependencies(&repo_path) {
-            Ok(d) => d,
-            Err(e) => return Err(anyhow!("Failed to parse dependencies: {}", e)),
-        };
+        let limits = self.limits;
+        let inventory = tokio::task::spawn_blocking(move || {
+            crate::supply_chain::osv::project_inventory(&repo_path, limits)
+        })
+        .await??;
+        let deps = inventory.deps;
 
         // Filter to specific dependency if requested
         let deps: Vec<_> = if let Some(dep_name) = dependency {
@@ -5822,7 +5937,15 @@ impl CodeIntelEngine {
             deps
         };
 
-        let vulns = analyzer.check_vulnerabilities(&deps);
+        let mut scan = crate::supply_chain::osv::upgrades(&deps).await?;
+        scan.skipped.extend(inventory.gaps);
+        let summary = scan.upgrade_summary();
+        let coverage = scan.coverage();
+        let vulns: Vec<_> = scan
+            .findings
+            .into_iter()
+            .filter(|finding| finding.upgrade_to.is_some())
+            .collect();
         let upgrades = analyzer.find_upgrade_path(&vulns);
 
         let mut output = String::new();
@@ -5832,13 +5955,9 @@ impl CodeIntelEngine {
             output.push_str(&format!("**Dependency**: {}\n\n", dep));
         }
 
-        if upgrades.is_empty() {
-            if dependency.is_some() {
-                output.push_str("No vulnerable versions found for this dependency.\n");
-            } else {
-                output.push_str("No vulnerable dependencies require upgrading.\n");
-            }
-        } else {
+        output.push_str(&coverage);
+        output.push_str(&summary);
+        if !upgrades.is_empty() {
             output.push_str(&format!("**Upgrades Recommended**: {}\n\n", upgrades.len()));
 
             output.push_str(
@@ -5961,29 +6080,7 @@ impl CodeIntelEngine {
         direction: &str,
     ) -> Result<String> {
         let repo_path = self.get_repo_path(repo_name)?;
-        let symbols = self
-            .symbols
-            .get(repo_name)
-            .map(|s| s.clone())
-            .unwrap_or_default();
-
-        let mut resolver = crate::incremental::SymbolResolver::new();
-
-        // Deduplicate file paths to avoid parsing the same file multiple times
-        let unique_files: std::collections::HashSet<_> =
-            symbols.iter().map(|s| s.file_path.clone()).collect();
-
-        // Parse imports from unique files only
-        for rel_path in unique_files {
-            let file_path = repo_path.join(&rel_path);
-            if file_path.exists() {
-                if let Ok(content) = std::fs::read_to_string(&file_path) {
-                    let imports = parse_imports_from_content(&content, &rel_path);
-                    resolver.register_imports(&file_path, imports);
-                }
-            }
-        }
-
+        let resolver = self.import_resolver(&repo_path, false);
         let graph = resolver.build_import_graph(&repo_path);
 
         let mut output = String::new();
@@ -6040,13 +6137,20 @@ impl CodeIntelEngine {
             output.push_str("| File | Dependencies | Dependents |\n");
             output.push_str("|------|--------------|------------|\n");
 
-            let mut file_stats: Vec<_> = symbols
-                .iter()
-                .map(|s| {
-                    let path = repo_path.join(&s.file_path);
-                    let deps = graph.dependencies(&path).len();
-                    let dependents = graph.dependents(&path).len();
-                    (s.file_path.clone(), deps, dependents)
+            let mut file_stats: Vec<_> = resolver
+                .get_imports()
+                .keys()
+                .map(|path| {
+                    let relative = path
+                        .strip_prefix(&repo_path)
+                        .unwrap_or(path)
+                        .display()
+                        .to_string();
+                    (
+                        relative,
+                        graph.dependencies(path).len(),
+                        graph.dependents(path).len(),
+                    )
                 })
                 .collect();
 
@@ -6067,32 +6171,8 @@ impl CodeIntelEngine {
         repo_name: &str,
         exclude_tests: Option<bool>,
     ) -> Result<String> {
-        use crate::security_rules::is_test_file;
-
         let repo_path = self.get_repo_path(repo_name)?;
-        let exclude_tests = exclude_tests.unwrap_or(true);
-        let symbols = self
-            .symbols
-            .get(repo_name)
-            .map(|s| s.clone())
-            .unwrap_or_default();
-
-        let mut resolver = crate::incremental::SymbolResolver::new();
-
-        // Parse imports from all files
-        for symbol in &symbols {
-            // Skip test files if exclude_tests is enabled
-            if exclude_tests && is_test_file(&symbol.file_path) {
-                continue;
-            }
-            let file_path = repo_path.join(&symbol.file_path);
-            if file_path.exists() {
-                if let Ok(content) = std::fs::read_to_string(&file_path) {
-                    let imports = parse_imports_from_content(&content, &symbol.file_path);
-                    resolver.register_imports(&file_path, imports);
-                }
-            }
-        }
+        let resolver = self.import_resolver(&repo_path, exclude_tests.unwrap_or(true));
 
         let graph = resolver.build_import_graph(&repo_path);
         let cycles = graph.find_cycles();
@@ -6171,62 +6251,29 @@ impl CodeIntelEngine {
             .map(|s| s.clone())
             .unwrap_or_default();
 
-        let mut resolver = crate::incremental::SymbolResolver::new();
-
-        // Track which files we've processed
-        let mut processed_files = std::collections::HashSet::new();
-
-        // Parse exports and imports from all files
-        for symbol in &symbols {
-            let file_path = repo_path.join(&symbol.file_path);
-
-            // Skip if already processed this file
-            if processed_files.contains(&file_path) {
-                continue;
+        let mut resolver = self.import_resolver(&repo_path, false);
+        let mut exports: HashMap<_, Vec<_>> = resolver
+            .get_imports()
+            .keys()
+            .map(|path| (path.clone(), Vec::new()))
+            .collect();
+        for symbol in symbols {
+            if symbol.signature.as_deref().is_some_and(|signature| {
+                signature.trim_start().starts_with("pub ") || signature.contains("export ")
+            }) {
+                exports
+                    .entry(repo_path.join(&symbol.file_path))
+                    .or_default()
+                    .push(ExportedSymbol {
+                        name: symbol.name.clone(),
+                        symbol,
+                        is_default: false,
+                        is_public: true,
+                    });
             }
-
-            if file_path.exists() {
-                if let Ok(content) = std::fs::read_to_string(&file_path) {
-                    // Parse imports
-                    let imports = parse_imports_from_content(&content, &symbol.file_path);
-                    resolver.register_imports(&file_path, imports);
-
-                    // Extract exports from symbols in this file
-                    let file_symbols: Vec<_> = symbols
-                        .iter()
-                        .filter(|s| s.file_path == symbol.file_path)
-                        .collect();
-
-                    let exports: Vec<ExportedSymbol> = file_symbols
-                        .into_iter()
-                        .filter_map(|s| {
-                            // Determine if symbol is public from signature
-                            let is_public = s
-                                .signature
-                                .as_ref()
-                                .map(|sig| {
-                                    sig.trim_start().starts_with("pub ") || sig.contains("export ")
-                                })
-                                .unwrap_or(false);
-
-                            // Only track public symbols
-                            if is_public {
-                                Some(ExportedSymbol {
-                                    name: s.name.clone(),
-                                    symbol: s.clone(),
-                                    is_default: false,
-                                    is_public: true,
-                                })
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
-
-                    resolver.index_file(&file_path, &[], exports);
-                    processed_files.insert(file_path);
-                }
-            }
+        }
+        for (file, entries) in exports {
+            resolver.index_file(&file, &[], entries);
         }
 
         // Configure analysis
@@ -6325,13 +6372,16 @@ impl CodeIntelEngine {
     pub async fn get_incremental_status(&self, repo_name: &str) -> Result<String> {
         let repo_path = self.get_repo_path(repo_name)?;
 
+        let repo_key = self.repo_key(self.owning_root(&repo_path).context("Unknown project")?);
+        let repo_name = repo_key.as_str();
+
         let mut output = String::new();
         output.push_str(&format!("# Incremental Index Status: {}\n\n", repo_name));
 
         // Count files and symbols
         let symbol_count = self.symbols.get(repo_name).map(|s| s.len()).unwrap_or(0);
 
-        let file_count = self.file_cache.len();
+        let file_count = self.repos.get(repo_name).map_or(0, |meta| meta.file_count);
 
         output.push_str("## Index Statistics\n\n");
         output.push_str(&format!("- **Repository**: {}\n", repo_path.display()));
@@ -6342,6 +6392,7 @@ impl CodeIntelEngine {
         if let Some(ref store) = self.index_store {
             let index_file = store.index_path(&repo_path);
             if index_file.exists() {
+                output.push_str(&format!("- **Index File**: {}\n", index_file.display()));
                 if let Ok(metadata) = std::fs::metadata(&index_file) {
                     output.push_str(&format!(
                         "- **Index File Size**: {}\n",
@@ -6390,6 +6441,8 @@ impl CodeIntelEngine {
         use crate::security_rules::is_test_file;
 
         let repo_path = self.get_repo_path(repo_name)?;
+        let canonical_key = self.repo_key(self.owning_root(&repo_path).context("Unknown project")?);
+        let repo_name = canonical_key.as_str();
         let exclude_tests = exclude_tests.unwrap_or(false); // Default false for symbol search
         let symbols = self
             .symbols
@@ -6415,22 +6468,10 @@ impl CodeIntelEngine {
         }
 
         // Search for usages in files
-        for entry in self.file_cache.iter() {
-            let path = entry.key();
-            let content = entry.value();
-
-            if !path.starts_with(&repo_path) {
-                continue;
-            }
-
-            let rel_path = path
-                .strip_prefix(&repo_path)
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|_| path.to_string_lossy().to_string());
-
-            // Skip test files if exclude_tests is enabled
+        self.for_each_indexed_file(&repo_path, |path, content| {
+            let rel_path = path.to_string_lossy();
             if exclude_tests && is_test_file(&rel_path) {
-                continue;
+                return;
             }
 
             for (line_num, line) in content.lines().enumerate() {
@@ -6445,10 +6486,10 @@ impl CodeIntelEngine {
 
                 if line.contains(symbol_name) {
                     let context = if is_import { "import" } else { "usage" };
-                    usages.push((rel_path.clone(), line_num + 1, context.to_string()));
+                    usages.push((rel_path.to_string(), line_num + 1, context.to_string()));
                 }
             }
-        }
+        });
 
         let mut output = String::new();
         output.push_str(&format!("# Symbol Usages: '{}'\n\n", symbol_name));
@@ -6564,20 +6605,14 @@ impl CodeIntelEngine {
             )
         })?;
 
-        let results = neural.search(query, max_results)?;
+        let scope = self.search_scope(repo)?;
+        let filtered_results = neural
+            .clone()
+            .search_project_async(scope, query.to_owned(), max_results)
+            .await?;
 
         let mut output = String::new();
         output.push_str(&format!("# Neural Search Results for: `{}`\n\n", query));
-
-        // Filter by repo if specified
-        let filtered_results: Vec<_> = if let Some(repo_name) = repo {
-            results
-                .into_iter()
-                .filter(|r| r.document.file_path.contains(repo_name))
-                .collect()
-        } else {
-            results
-        };
 
         if filtered_results.is_empty() {
             output.push_str("No results found.\n");
@@ -6634,27 +6669,43 @@ impl CodeIntelEngine {
 
         // Get the symbol's code
         let repo_path = self.get_repo_path(repo)?;
+        let repo_key = self.repo_key(self.owning_root(&repo_path).context("Unknown project")?);
+        let repo = repo_key.as_str();
         let file_path = validate_path(&repo_path, path)?;
-        let content = std::fs::read_to_string(&file_path)?;
-
-        // Find the symbol in our index
+        let root = self.owning_root(&repo_path).context("Unknown project")?;
+        let relative = file_path.strip_prefix(root)?.to_string_lossy();
         let symbols = self
             .symbols
             .get(repo)
             .ok_or_else(|| anyhow!("Repository not indexed"))?;
-        let symbol = symbols
+        let (ordinal, symbol) = symbols
             .iter()
-            .find(|s| s.name == function && s.file_path == path)
+            .filter(|s| s.file_path == relative)
+            .enumerate()
+            .find(|(_, s)| s.name == function || s.qualified_name.as_deref() == Some(function))
             .ok_or_else(|| anyhow!("Symbol not found: {}", function))?;
-
-        // Extract the symbol's code
-        let lines: Vec<&str> = content.lines().collect();
+        let symbol_id = NeuralEngine::document_id(repo, &symbol_document_id(symbol, ordinal));
         let start = symbol.start_line.saturating_sub(1);
-        let end = symbol.end_line.min(lines.len());
-        let symbol_code = lines[start..end].join("\n");
-
-        // Search for similar code
-        let results = neural.search(&symbol_code, 20)?;
+        let lines = symbol.end_line.saturating_sub(start);
+        drop(symbols);
+        let symbol_code = self
+            .search_indexes
+            .get(repo)
+            .and_then(|index| {
+                index.inner.read().file_content(&relative).map(|content| {
+                    content
+                        .lines()
+                        .skip(start)
+                        .take(lines)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+            })
+            .context("Source file not indexed")?;
+        let results = neural
+            .clone()
+            .search_project_async(Some(repo.to_owned()), symbol_code, 20)
+            .await?;
 
         let mut output = String::new();
         output.push_str(&format!("# Semantic Clones of `{}`\n\n", function));
@@ -6662,9 +6713,7 @@ impl CodeIntelEngine {
 
         let filtered: Vec<_> = results
             .into_iter()
-            .filter(|r| {
-                r.similarity >= threshold && r.document.symbol_name.as_deref() != Some(function)
-            })
+            .filter(|r| r.similarity >= threshold && r.document.id != symbol_id)
             .collect();
 
         if filtered.is_empty() {
@@ -6799,34 +6848,18 @@ impl CodeIntelEngine {
         let full_path = validate_path(&repo_meta.path, path)?;
 
         if full_path.is_dir() {
-            let mut files: Vec<(PathBuf, String, String, Arc<String>)> = self
-                .file_cache
-                .iter()
-                .filter(|entry| path_is_within_repo(entry.key(), &full_path))
-                .filter_map(|entry| {
-                    let display_path = entry
-                        .key()
-                        .strip_prefix(&repo_meta.path)
-                        .unwrap_or(entry.key())
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    if exclude_tests && is_test_file(&display_path) {
-                        return None;
-                    }
-
-                    let language = detect_language_from_path(&display_path);
-                    if !is_type_checkable_language(&language) {
-                        return None;
-                    }
-
-                    Some((
-                        entry.key().clone(),
-                        display_path,
-                        language,
-                        entry.value().clone(),
-                    ))
-                })
-                .collect();
+            let mut files = Vec::new();
+            self.for_each_indexed_file(&repo_meta.path, |relative, content| {
+                let path = repo_meta.path.join(relative);
+                let display = relative.to_string_lossy().replace('\\', "/");
+                if !path.starts_with(&full_path) || (exclude_tests && is_test_file(&display)) {
+                    return;
+                }
+                let language = detect_language_from_path(&display);
+                if is_type_checkable_language(&language) {
+                    files.push((path, display, language, content.to_owned()));
+                }
+            });
             files.sort_by(|left, right| left.1.cmp(&right.1));
 
             let mut function_count = 0usize;
@@ -7188,42 +7221,22 @@ impl CodeIntelEngine {
 
         let repo_path = self.get_repo_path(repo)?;
 
-        // Use cached symbols to get unique file paths (same approach as get_import_graph)
-        let symbols = self
-            .symbols
-            .get(repo)
-            .map(|s| s.clone())
-            .unwrap_or_default();
-
-        let unique_files: std::collections::HashSet<_> =
-            symbols.iter().map(|s| s.file_path.clone()).collect();
-
-        let mut files: HashMap<String, Vec<String>> = HashMap::new();
+        let mut files = HashMap::new();
         let mut node_count = 0;
-
-        for rel_path in unique_files {
+        self.for_each_indexed_file(&repo_path, |relative, content| {
             if node_count >= max_nodes {
-                break;
+                return;
             }
-
-            // Try the file_cache first, fall back to disk read
-            let abs_path = repo_path.join(&rel_path);
-            let content = if let Some(cached) = self.file_cache.get(&abs_path) {
-                cached.clone()
-            } else if let Ok(content) = std::fs::read_to_string(&abs_path) {
-                std::sync::Arc::new(content)
-            } else {
-                continue;
-            };
-
-            let imports = parse_imports_from_content(&content, &rel_path);
-            let import_paths: Vec<String> = imports.iter().map(|i| i.import_path.clone()).collect();
-
-            if !import_paths.is_empty() {
-                node_count += 1 + import_paths.len(); // source file + targets
-                files.insert(rel_path, import_paths);
+            let path = relative.to_string_lossy();
+            let imports: Vec<_> = parse_imports_from_content(content, &path)
+                .into_iter()
+                .map(|import| import.import_path)
+                .collect();
+            if !imports.is_empty() {
+                node_count += 1 + imports.len();
+                files.insert(path.into_owned(), imports);
             }
-        }
+        });
 
         let cycles: Vec<Vec<String>> = Vec::new();
 
@@ -7232,7 +7245,7 @@ impl CodeIntelEngine {
 
     /// Get symbol graph data for visualization
     ///
-    /// Iterates the file cache directly to find references instead of round-tripping
+    /// Reads the published file inventory to find references instead of round-tripping
     /// through the markdown-formatted `find_references` output.
     ///
     /// # Arguments
@@ -7266,42 +7279,29 @@ impl CodeIntelEngine {
             line: target_symbol.start_line,
         };
 
-        // Iterate file_cache directly to find references (same logic as text_search_references)
+        // Read references from the same published source inventory as text search.
         let repo_path = self.get_repo_path(repo)?;
         let mut references = Vec::new();
 
         // Reserve one node for the definition itself
         let max_refs = max_nodes.saturating_sub(1);
 
-        for entry in self.file_cache.iter() {
+        self.for_each_indexed_file(&repo_path, |path, content| {
             if references.len() >= max_refs {
-                break;
+                return;
             }
-
-            let file_path = entry.key();
-            if !file_path.starts_with(&repo_path) {
-                continue;
-            }
-
-            let rel_path = file_path
-                .strip_prefix(&repo_path)
-                .unwrap_or(file_path)
-                .to_string_lossy()
-                .to_string();
-
-            let content = entry.value();
             for (line_num, line) in content.lines().enumerate() {
                 if references.len() >= max_refs {
                     break;
                 }
                 if line.contains(symbol_name) {
                     references.push(crate::tool_handlers::graph::SymbolReference {
-                        file_path: rel_path.clone(),
+                        file_path: path.display().to_string(),
                         line: line_num + 1,
                     });
                 }
             }
-        }
+        });
 
         Ok(crate::tool_handlers::graph::SymbolGraphData {
             definition,
@@ -7455,40 +7455,24 @@ impl CodeIntelEngine {
     ) -> Result<crate::tool_handlers::graph::SecurityVizData> {
         let repo_path = self.get_repo_path(repo)?;
 
-        // Use cached security rules engine (already has compiled patterns)
-        let engine = &self.security_engine;
-
-        // Collect valid file paths first
-        let valid_files: Vec<(std::path::PathBuf, String)> = file_paths
-            .iter()
-            .filter_map(|file_path| {
-                let full_path = if std::path::Path::new(file_path).is_absolute() {
-                    std::path::PathBuf::from(file_path)
-                } else {
-                    repo_path.join(file_path)
-                };
-
-                if !full_path.is_file() {
-                    return None;
-                }
-
-                let path_str = full_path.to_string_lossy().to_string();
-                if !is_security_scannable(&path_str) {
-                    return None;
-                }
-
-                Some((full_path, path_str))
-            })
-            .collect();
-
-        // Scan files in parallel using rayon
-        let all_findings: Vec<_> = valid_files
+        let root = self.owning_root(&repo_path).context("Unknown project")?;
+        let index = self
+            .search_indexes
+            .get(&self.repo_key(root))
+            .context("Project not indexed")?;
+        let generation = index.inner.read();
+        let all_findings: Vec<_> = file_paths
             .par_iter()
-            .filter_map(|(full_path, path_str)| {
-                std::fs::read_to_string(full_path).ok().map(|content| {
-                    let language = detect_language_from_path(path_str);
-                    engine.scan(&content, path_str, &language)
-                })
+            .filter_map(|file_path| {
+                let path = repo_path.join(file_path);
+                path.strip_prefix(&repo_path).ok()?;
+                let key: PathBuf = path.strip_prefix(root).ok()?.components().collect();
+                let relative = key.to_str()?;
+                let content = generation.file_content(relative)?;
+                Some(
+                    self.security_engine
+                        .scan(content, relative, self.security_language(relative)),
+                )
             })
             .flatten()
             .collect();
@@ -7957,30 +7941,17 @@ impl CodeIntelEngine {
             .get(repo)
             .ok_or_else(|| anyhow!("Repository not found: {}", repo))?;
 
-        // Build file info from file cache, filtered by repo path
         let repo_path = repo_meta.path.clone();
-        drop(repo_meta); // Release the borrow before iterating file_cache
-
-        let files: Vec<FileInfo> = self
-            .file_cache
-            .iter()
-            .filter(|entry| entry.key().starts_with(&repo_path))
-            .map(|entry| {
-                let path = entry.key();
-                let path_str = path.to_string_lossy().to_string();
-                let relative_path = path
-                    .strip_prefix(&repo_path)
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|_| path_str.clone());
-                let language = detect_language_from_path(&path_str);
-                let size_bytes = entry.value().len();
-                FileInfo {
-                    path: relative_path,
-                    language,
-                    size_bytes,
-                }
-            })
-            .collect();
+        drop(repo_meta);
+        let mut files = Vec::new();
+        self.for_each_indexed_file(&repo_path, |relative, content| {
+            let path = relative.to_string_lossy().into_owned();
+            files.push(FileInfo {
+                language: detect_language_from_path(&path),
+                path,
+                size_bytes: content.len(),
+            });
+        });
 
         // Build symbol info
         let symbols: Vec<SymbolInfo> = self
@@ -8227,11 +8198,6 @@ fn format_finding(f: &crate::security_rules::SecurityFinding) -> String {
     s
 }
 
-/// File extensions supported for security scanning
-const SECURITY_SCAN_EXTENSIONS: &[&str] = &[
-    ".py", ".js", ".ts", ".tsx", ".go", ".rs", ".c", ".cpp", ".h", ".java", ".rb", ".php",
-];
-
 /// Parse severity threshold from string
 fn parse_severity_threshold(threshold: Option<&str>) -> crate::taint::Severity {
     use crate::taint::Severity;
@@ -8245,11 +8211,24 @@ fn parse_severity_threshold(threshold: Option<&str>) -> crate::taint::Severity {
     }
 }
 
-/// Check if file extension is supported for security scanning
-fn is_security_scannable(path: &str) -> bool {
-    SECURITY_SCAN_EXTENSIONS
-        .iter()
-        .any(|ext| path.ends_with(ext))
+fn is_taint_scannable(path: &str) -> bool {
+    matches!(
+        Path::new(path).extension().and_then(|e| e.to_str()),
+        Some(
+            "py" | "js"
+                | "ts"
+                | "tsx"
+                | "go"
+                | "rs"
+                | "php"
+                | "java"
+                | "rb"
+                | "c"
+                | "cpp"
+                | "cs"
+                | "kt"
+        )
+    )
 }
 
 /// OWASP Top 10 2021 categories
@@ -8405,49 +8384,69 @@ fn expand_path(path: &Path) -> Result<PathBuf> {
     }
 }
 
-fn path_is_within_repo(path: &Path, repo: &Path) -> bool {
-    if path.starts_with(repo) {
-        return true;
+fn symbol_document_id(symbol: &Symbol, ordinal: usize) -> String {
+    format!("{}:{ordinal}:{}", symbol.file_path, symbol.name)
+}
+
+fn project_indexes<T>(indexes: &DashMap<String, Arc<T>>, repo: Option<&str>) -> Vec<Arc<T>> {
+    match repo {
+        Some(name) => indexes
+            .get(name)
+            .map(|entry| Arc::clone(entry.value()))
+            .into_iter()
+            .collect(),
+        None => indexes
+            .iter()
+            .map(|entry| Arc::clone(entry.value()))
+            .collect(),
     }
+}
 
-    let Ok(repo_canonical) = repo.canonicalize() else {
-        return false;
-    };
-
-    if let Ok(path_canonical) = path.canonicalize() {
-        return path_canonical.starts_with(&repo_canonical);
+fn watch_path_in_root(path: &Path, root: &Path) -> Option<PathBuf> {
+    if path.starts_with(root)
+        && !path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Some(path.to_owned());
     }
-
-    let Some(parent) = path.parent() else {
-        return false;
-    };
-    let Ok(parent_canonical) = parent.canonicalize() else {
-        return false;
-    };
-
-    parent_canonical.starts_with(repo_canonical)
+    // Keep the final component lexical: a changed symlink is an ineligible entry,
+    // and deleted files have no inode left to canonicalize.
+    let mut ancestor = path.parent()?;
+    while !ancestor.exists() {
+        ancestor = ancestor.parent()?;
+    }
+    let canonical = crate::persist::canonicalize_repository(ancestor)
+        .ok()?
+        .join(path.strip_prefix(ancestor).ok()?);
+    if canonical.starts_with(root) {
+        return Some(canonical);
+    }
+    crate::persist::canonicalize_repository(path)
+        .ok()
+        .filter(|p| p == root)
 }
 
 /// Validate that a requested path is within the repository root to prevent path traversal attacks
 fn validate_path(repo_root: &Path, requested: &str) -> Result<PathBuf> {
-    // Don't allow paths starting with /
-    if requested.starts_with('/') {
+    let requested = Path::new(requested);
+    if requested.has_root()
+        || matches!(
+            requested.components().next(),
+            Some(std::path::Component::Prefix(_))
+        )
+    {
         return Err(anyhow!("Absolute paths not allowed"));
     }
 
     // Build and canonicalize the full path
     let full_path = repo_root.join(requested);
 
-    // Canonicalize both paths for comparison (handles ../ etc)
-    let canonical_root = repo_root
-        .canonicalize()
-        .context("Failed to canonicalize repo root")?;
-    let canonical_path = full_path
-        .canonicalize()
+    // Registered roots and directory scopes were canonicalized before this
+    // operation. Resolving a replaced root again would change its boundary.
+    let canonical_path = crate::persist::canonicalize_repository(&full_path)
         .context("Path does not exist or cannot be accessed")?;
-
-    // Verify the requested path is within the repo root
-    if !canonical_path.starts_with(&canonical_root) {
+    if !canonical_path.starts_with(repo_root) {
         return Err(anyhow!(
             "Path traversal attempt blocked: path is outside repository"
         ));
@@ -8606,4 +8605,254 @@ fn get_language_from_path(path: &str) -> String {
         _ => "unknown",
     }
     .to_string()
+}
+
+#[cfg(test)]
+mod project_content_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_startup_reports_the_cause_and_retries() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("project");
+        std::fs::create_dir(&root)?;
+        let engine = CodeIntelEngine::new(fixture.path().join("cache"), vec![root.clone()]).await?;
+        std::fs::remove_dir(&root)?;
+        assert!(engine.complete_initialization().await.is_err());
+        assert!(engine
+            .get_index_status(None)
+            .await?
+            .contains("Project root is unavailable"));
+        std::fs::create_dir(&root)?;
+        std::fs::write(root.join("lib.rs"), "pub fn recovered() {}")?;
+        engine.reindex(Some("project")).await?;
+        assert!(engine.is_fully_initialized());
+        assert!(engine.indexing_progress_message().is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn full_inventory_tools_survive_limits_and_file_replacement() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("project");
+        std::fs::create_dir(&root)?;
+        for name in ["a", "b"] {
+            std::fs::write(
+                root.join(format!("{name}.rs")),
+                format!("pub fn {name}() {{ let magpie = 1; }}"),
+            )?;
+        }
+        std::fs::write(root.join("0.unsupported"), "auxiliary")?;
+        let mut engine =
+            CodeIntelEngine::new(fixture.path().join("cache"), vec![root.clone()]).await?;
+        engine.limits.max_cached_files = 1;
+        engine.limits.max_index_files = 2;
+        engine.complete_initialization().await?;
+        for mode in ["hybrid", "bm25"] {
+            let result = engine
+                .hybrid_search("magpie", Some("project"), 10, mode, None)
+                .await?;
+            assert!(
+                result.contains("a.rs") && result.contains("b.rs"),
+                "{result}"
+            );
+        }
+        let result = engine
+            .search_chunks("magpie", Some("project"), None, 10, None)
+            .await?;
+        assert!(
+            result.contains("a.rs") && result.contains("b.rs"),
+            "{result}"
+        );
+        let result = engine
+            .find_references("project", "magpie", true, None)
+            .await?;
+        assert!(
+            result.contains("a.rs") && result.contains("b.rs"),
+            "{result}"
+        );
+        let result = engine.get_chunk_stats("project").await?;
+        assert!(result.contains("**Files processed**: 2"), "{result}");
+        let canonical = crate::persist::canonicalize_repository(&root)?;
+        assert_eq!(
+            engine.with_project_chunks(&canonical, |cache| cache.files_chunked)?,
+            2
+        );
+        engine.reindex(Some("project")).await?;
+        assert_eq!(
+            engine.with_project_chunks(&canonical, |cache| cache.files_chunked)?,
+            2
+        );
+        std::fs::remove_file(root.join("a.rs"))?;
+        std::fs::write(root.join("b.rs"), "pub fn waxwing() {}")?;
+        engine.reindex(Some("project")).await?;
+        let result = engine
+            .hybrid_search("magpie", Some("project"), 10, "bm25", None)
+            .await?;
+        assert!(result.contains("**Results**: 0"), "{result}");
+        let result = engine
+            .search_chunks("waxwing", Some("project"), None, 10, None)
+            .await?;
+        assert!(result.contains("b.rs"), "{result}");
+        assert_eq!(
+            engine.with_project_chunks(&canonical, |cache| cache.files_chunked)?,
+            3
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn text_search_covers_indexed_files_beyond_the_content_cache() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("project");
+        std::fs::create_dir(&root)?;
+        std::fs::write(root.join("a.rs"), "pub fn bluejay() {}")?;
+        std::fs::write(root.join("b.rs"), "pub fn grebe() {}")?;
+        let mut engine = CodeIntelEngine::new(fixture.path().join("cache"), vec![root]).await?;
+        engine.limits.max_cached_files = 1;
+        engine.complete_initialization().await?;
+        for word in ["bluejay", "grebe"] {
+            let result = engine
+                .search_code(Some("project"), word, None, 1, None)
+                .await?;
+            assert!(result.contains(&format!("pub fn {word}")), "{result}");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_neural_provider_keeps_the_published_generation_readable() -> Result<()> {
+        // Fail the first refresh request after startup, then retry it with a
+        // deliberately blocked provider to check both visibility and recovery.
+        struct Backend {
+            call: AtomicUsize,
+            started: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            resume: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+        impl crate::neural::EmbeddingBackend for Backend {
+            fn dimension(&self) -> usize {
+                2
+            }
+            fn embed(&self, _: &str) -> Result<Vec<f32>> {
+                Ok(vec![1.0, 0.0])
+            }
+            fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+                match self.call.fetch_add(1, Ordering::Relaxed) {
+                    1 => return Err(anyhow!("unavailable")),
+                    2 => {
+                        self.started
+                            .lock()
+                            .unwrap()
+                            .take()
+                            .unwrap()
+                            .send(())
+                            .unwrap();
+                        self.resume
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(std::time::Duration::from_secs(5))?;
+                    }
+                    _ => {}
+                }
+                Ok(vec![vec![1.0, 0.0]; texts.len()])
+            }
+        }
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("project");
+        std::fs::create_dir(&root)?;
+        let path = root.join("api.py");
+        std::fs::write(&path, "def old():\n    return 1")?;
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let backend = Backend {
+            call: AtomicUsize::new(0),
+            started: std::sync::Mutex::new(Some(started_tx)),
+            resume: std::sync::Mutex::new(resume_rx),
+        };
+        let mut engine = CodeIntelEngine::new(fixture.path().join("cache"), vec![root]).await?;
+        engine.neural_engine = Some(Arc::new(NeuralEngine::with_test_backend(Arc::new(backend))));
+        let engine = Arc::new(engine);
+        engine.complete_initialization().await?;
+        std::fs::write(path, "def new():\n    return 2")?;
+        engine.reindex(Some("project")).await?;
+        assert!(engine
+            .neural_search(Some("project"), "new", 5)
+            .await?
+            .contains("No results"));
+        let writer = {
+            let engine = engine.clone();
+            tokio::spawn(async move { engine.reindex(Some("project")).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), started_rx).await??;
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            engine.read_generations(Some("project")),
+        )
+        .await?;
+        let symbols = engine
+            .find_symbols("project", None, None, None, None)
+            .await?;
+        assert!(symbols.contains("new"), "{symbols}");
+        drop(read);
+        resume_tx.send(())?;
+        writer.await??;
+        assert!(engine
+            .neural_search(Some("project"), "new", 5)
+            .await?
+            .contains("def new"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refresh_requested_during_an_active_scan_validates_again() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let root = workspace.path().canonicalize()?;
+        let source = root.join("lib.rs");
+        std::fs::write(&source, "pub fn old_name() {}")?;
+        let cache = tempfile::tempdir()?;
+        let engine = CodeIntelEngine::new(cache.path().into(), vec![root.clone()]).await?;
+        engine.complete_initialization().await?;
+        let project = &engine.projects[&root];
+        let guard = project.state.lock().await;
+        // A scan has already read the old bytes when the caller makes an edit.
+        let in_flight = project.started_scan.fetch_add(1, Ordering::AcqRel) + 1;
+        std::fs::write(&source, "pub fn new_name() {}")?;
+        let trailing = engine.refresh_project(&root, None);
+        tokio::pin!(trailing);
+        tokio::select! { biased; _ = &mut trailing => panic!("writer lock was bypassed"), _ = std::future::ready(()) => () }
+        project.completed_scan.store(in_flight, Ordering::Release);
+        drop(guard);
+        assert_eq!(trailing.await?, 1);
+        assert_eq!(
+            project.completed_scan.load(Ordering::Acquire),
+            in_flight + 1
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn overlapping_manual_refreshes_share_one_completed_scan() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let root = workspace.path().canonicalize()?;
+        let cache = tempfile::tempdir()?;
+        let engine = CodeIntelEngine::new(cache.path().into(), vec![root.clone()]).await?;
+        engine.complete_initialization().await?;
+        let project = &engine.projects[&root];
+        let before = project.completed_scan.load(Ordering::Acquire);
+        let guard = project.state.lock().await;
+        let a = engine.refresh_project(&root, None);
+        let b = engine.refresh_project(&root, None);
+        tokio::pin!(a, b);
+        tokio::select! { biased; _ = &mut a => panic!("writer lock was bypassed"), _ = std::future::ready(()) => () }
+        tokio::select! { biased; _ = &mut b => panic!("writer lock was bypassed"), _ = std::future::ready(()) => () }
+        drop(guard);
+        tokio::try_join!(a, b)?;
+        assert_eq!(project.completed_scan.load(Ordering::Acquire), before + 1);
+        Ok(())
+    }
 }

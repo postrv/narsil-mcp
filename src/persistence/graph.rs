@@ -9,8 +9,11 @@ use oxigraph::sparql::{
     DefaultServiceHandler, QueryResults, QuerySolution, QuerySolutionIter, SparqlEvaluator,
 };
 use oxigraph::store::Store;
+use std::collections::BTreeMap;
 use std::io::{BufReader, Cursor};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+mod projects;
 
 use crate::persistence::ontology::NARSIL_ONTOLOGY;
 
@@ -76,6 +79,8 @@ impl DefaultServiceHandler for LocalOnlyServiceHandler {
 /// ```
 pub struct KnowledgeGraph {
     store: Store,
+    projects: BTreeMap<PathBuf, Store>,
+    combined: parking_lot::Mutex<Option<Store>>,
 }
 
 impl std::fmt::Debug for KnowledgeGraph {
@@ -105,7 +110,7 @@ impl KnowledgeGraph {
     /// ```
     pub fn open(path: &Path) -> Result<Self> {
         let store = Store::open(path).map_err(|e| anyhow!("Failed to open store: {e}"))?;
-        Ok(Self { store })
+        Ok(Self::from_store(store))
     }
 
     /// Creates an in-memory knowledge graph (non-persistent).
@@ -124,7 +129,7 @@ impl KnowledgeGraph {
     /// Returns an error if the store cannot be created.
     pub fn in_memory() -> Result<Self> {
         let store = Store::new().map_err(|e| anyhow!("Failed to create in-memory store: {e}"))?;
-        Ok(Self { store })
+        Ok(Self::from_store(store))
     }
 
     /// Loads the narsil ontology into the graph.
@@ -144,13 +149,14 @@ impl KnowledgeGraph {
         let reader = BufReader::new(Cursor::new(NARSIL_ONTOLOGY));
         let quads = parser.for_reader(reader);
 
+        let mut tx = self.store.start_transaction()?;
         for quad_result in quads {
             let quad = quad_result.map_err(|e| anyhow!("Failed to parse ontology: {e}"))?;
-            self.store
-                .insert(&quad)
-                .map_err(|e| anyhow!("Failed to insert quad: {e}"))?;
+            tx.insert(&quad);
         }
 
+        tx.commit()?;
+        self.invalidate_read_store();
         Ok(())
     }
 
@@ -273,6 +279,7 @@ impl KnowledgeGraph {
         self.store
             .insert(&quad)
             .map_err(|e| anyhow!("Failed to insert quad: {e}"))?;
+        self.invalidate_read_store();
 
         Ok(())
     }
@@ -299,6 +306,7 @@ impl KnowledgeGraph {
         self.store
             .insert(&quad)
             .map_err(|e| anyhow!("Failed to insert quad: {e}"))?;
+        self.invalidate_read_store();
 
         Ok(())
     }
@@ -325,6 +333,7 @@ impl KnowledgeGraph {
         self.store
             .insert(&quad)
             .map_err(|e| anyhow!("Failed to insert quad: {e}"))?;
+        self.invalidate_read_store();
 
         Ok(())
     }
@@ -352,6 +361,7 @@ impl KnowledgeGraph {
         self.store
             .insert(&quad)
             .map_err(|e| anyhow!("Failed to insert quad: {e}"))?;
+        self.invalidate_read_store();
         Ok(())
     }
 
@@ -380,7 +390,7 @@ impl KnowledgeGraph {
             .with_default_service_handler(LocalOnlyServiceHandler)
             .parse_query(sparql)
             .map_err(|e| anyhow!("Failed to parse query: {e}"))?
-            .on_store(&self.store)
+            .on_store(&self.read_store()?)
             .execute()
             .map_err(|e| anyhow!("Query execution failed: {e}"))?;
 
@@ -411,7 +421,7 @@ impl KnowledgeGraph {
             .with_default_service_handler(LocalOnlyServiceHandler)
             .parse_query(sparql)
             .map_err(|e| anyhow!("Failed to parse query: {e}"))?
-            .on_store(&self.store)
+            .on_store(&self.read_store()?)
             .execute()
             .map_err(|e| anyhow!("Query execution failed: {e}"))?;
 
@@ -419,6 +429,96 @@ impl KnowledgeGraph {
             QueryResults::Boolean(result) => Ok(result),
             _ => Err(anyhow!("Expected ASK query")),
         }
+    }
+
+    /// Replace the symbol and file triples generated for a single checkout.
+    /// Readers see either the previous index or the complete replacement.
+    ///
+    /// # Errors
+    /// Returns an error if transformation, storage reads, or the transaction fails.
+    pub fn replace_project_index<'a>(
+        &self,
+        repo: &str,
+        generation: &str,
+        symbols: &[crate::symbols::Symbol],
+        files: impl Iterator<Item = &'a str>,
+    ) -> Result<bool> {
+        self.publish_index(repo, generation, symbols, files, false)
+    }
+
+    fn publish_index<'a>(
+        &self,
+        repo: &str,
+        generation: &str,
+        symbols: &[crate::symbols::Symbol],
+        files: impl Iterator<Item = &'a str>,
+        single_project: bool,
+    ) -> Result<bool> {
+        use crate::persistence::{RepositoryTransformer, SymbolTransformer};
+        let repo = crate::validation::sanitize_iri_component(repo);
+        let root = NamedNode::new(format!("{CODE_BASE_IRI}{repo}"))?;
+        let predicate = Self::narsil_node("indexGeneration");
+        let state_graph = Self::narsil_node("indexMetadata");
+        let marker = Quad::new(
+            root.clone(),
+            predicate.clone(),
+            Literal::new_simple_literal(generation),
+            state_graph.clone(),
+        );
+        let mut tx = self.store.start_transaction()?;
+        if tx.contains(&marker)? {
+            return Ok(false);
+        }
+        let staged = Self::in_memory()?;
+        SymbolTransformer::transform_many(&staged, &repo, symbols.iter())?;
+        RepositoryTransformer::transform(&staged, &repo, files)?;
+        // A project's display name can change when another root has the same
+        // basename. Its dedicated store must retire the former alias as well.
+        let mut aliases = std::collections::HashSet::from([root]);
+        if single_project {
+            for old in tx.quads_for_pattern(
+                None,
+                Some(predicate.as_ref()),
+                None,
+                Some(state_graph.as_ref().into()),
+            ) {
+                if let NamedOrBlankNode::NamedNode(alias) = old?.subject {
+                    aliases.insert(alias);
+                }
+            }
+        }
+        for alias in aliases {
+            for old in Self::generated_facts(&self.store, Some(&alias))? {
+                tx.remove(&old);
+            }
+        }
+        for quad in staged.store.iter() {
+            tx.insert(&quad?);
+        }
+        tx.insert(&marker);
+        tx.commit()?;
+        self.invalidate_read_store();
+        Ok(true)
+    }
+
+    fn is_generated_symbol_fact(triple: &Quad) -> bool {
+        if triple.predicate.as_ref() == vocab::rdf::TYPE {
+            return matches!(&triple.object, Term::NamedNode(class)
+                if matches!(class.as_str().strip_prefix(NARSIL_BASE_IRI), Some("Function" | "Method" | "Class" | "Struct" | "Enum" | "Trait" | "Module" | "Constant" | "Variable" | "Symbol")));
+        }
+        matches!(
+            triple.predicate.as_str().strip_prefix(NARSIL_BASE_IRI),
+            Some(
+                "name"
+                    | "filePath"
+                    | "startLine"
+                    | "endLine"
+                    | "symbolKind"
+                    | "signature"
+                    | "docComment"
+                    | "qualifiedName"
+            )
+        )
     }
 
     /// Clears all triples in a named graph.
@@ -431,9 +531,14 @@ impl KnowledgeGraph {
     ///
     /// Returns an error if clearing fails.
     pub fn clear_graph(&self, graph: &GraphName) -> Result<()> {
-        self.store
-            .clear_graph(graph)
-            .map_err(|e| anyhow!("Failed to clear graph: {e}"))?;
+        if self.projects.len() > 1 {
+            for store in self.projects.values() {
+                store.clear_graph(graph)?;
+                self.invalidate_read_store();
+            }
+        } else {
+            self.store.clear_graph(graph)?;
+        }
         Ok(())
     }
 
@@ -447,7 +552,9 @@ impl KnowledgeGraph {
     /// ```
     #[must_use]
     pub fn len(&self) -> usize {
-        self.store.len().unwrap_or(0)
+        self.read_store()
+            .and_then(|store| Ok(store.len()?))
+            .unwrap_or(0)
     }
 
     /// Returns true if the store is empty.
@@ -467,7 +574,7 @@ impl KnowledgeGraph {
             let mut serializer =
                 RdfSerializer::from_format(RdfFormat::Turtle).for_writer(&mut buffer);
 
-            for quad_result in self.store.iter() {
+            for quad_result in self.read_store()?.iter() {
                 let quad = quad_result.map_err(|e| anyhow!("Failed to read quad: {e}"))?;
                 serializer
                     .serialize_quad(&quad)
@@ -493,7 +600,7 @@ impl KnowledgeGraph {
             let mut serializer =
                 RdfSerializer::from_format(RdfFormat::NQuads).for_writer(&mut buffer);
 
-            for quad_result in self.store.iter() {
+            for quad_result in self.read_store()?.iter() {
                 let quad = quad_result.map_err(|e| anyhow!("Failed to read quad: {e}"))?;
                 serializer
                     .serialize_quad(&quad)
@@ -519,19 +626,21 @@ impl KnowledgeGraph {
     /// Returns an error if parsing or insertion fails.
     pub fn import_turtle(&self, turtle: &str) -> Result<()> {
         let parser = RdfParser::from_format(RdfFormat::Turtle)
+            .rename_blank_nodes()
             .with_base_iri(NARSIL_BASE_IRI)
             .map_err(|e| anyhow!("Invalid base IRI: {e}"))?;
 
         let reader = BufReader::new(Cursor::new(turtle));
         let quads = parser.for_reader(reader);
 
+        let mut tx = self.store.start_transaction()?;
         for quad_result in quads {
             let quad = quad_result.map_err(|e| anyhow!("Failed to parse RDF: {e}"))?;
-            self.store
-                .insert(&quad)
-                .map_err(|e| anyhow!("Failed to insert quad: {e}"))?;
+            tx.insert(&quad);
         }
 
+        tx.commit()?;
+        self.invalidate_read_store();
         Ok(())
     }
 }
@@ -539,6 +648,35 @@ impl KnowledgeGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_a_project_removes_old_files_and_preserves_siblings() -> Result<()> {
+        let graph = KnowledgeGraph::in_memory()?;
+        graph.replace_project_index("first", "1", &[], ["old.rs"].into_iter())?;
+        graph.replace_project_index("other", "1", &[], ["keep.rs"].into_iter())?;
+        graph.replace_project_index("first", "2", &[], ["new.rs"].into_iter())?;
+        let files = graph.query(&format!(
+            "SELECT ?p WHERE {{ ?f <{NARSIL_BASE_IRI}filePath> ?p }}"
+        ))?;
+        let paths: Vec<_> = files
+            .iter()
+            .filter_map(|s| s.get("p"))
+            .map(ToString::to_string)
+            .collect();
+        assert!(paths.contains(&"\"keep.rs\"".to_string()));
+        assert!(paths.contains(&"\"new.rs\"".to_string()));
+        assert!(!paths.contains(&"\"old.rs\"".to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn identical_index_generation_skips_graph_writes() -> Result<()> {
+        let graph = KnowledgeGraph::in_memory()?;
+        assert!(graph.replace_project_index("repo", "first", &[], ["lib.rs"].into_iter())?);
+        assert!(!graph.replace_project_index("repo", "first", &[], ["lib.rs"].into_iter())?);
+        assert!(graph.replace_project_index("repo", "second", &[], ["other.rs"].into_iter())?);
+        Ok(())
+    }
 
     #[test]
     fn test_in_memory_graph_creation() {
@@ -780,6 +918,21 @@ mod tests {
         graph.import_turtle(turtle).unwrap();
 
         assert_eq!(graph.len(), 2);
+    }
+
+    #[test]
+    fn turtle_blank_labels_are_local_to_each_input_document() -> Result<()> {
+        let graph = KnowledgeGraph::in_memory()?;
+        graph.import_turtle("_:person <urn:name> 'Alice' .")?;
+        graph.import_turtle("_:person <urn:name> 'Bob' .")?;
+        assert!(!graph.ask("ASK { ?person <urn:name> 'Alice', 'Bob' }")?);
+        assert_eq!(
+            graph
+                .query("SELECT DISTINCT ?person { ?person <urn:name> ?n }")?
+                .len(),
+            2
+        );
+        Ok(())
     }
 
     #[test]

@@ -73,7 +73,19 @@ impl JsonRpcResponse {
     }
 }
 
+enum RefreshState {
+    Checking,
+    Ready,
+    Failed(String),
+}
+
+struct Attachment {
+    state: tokio::sync::watch::Receiver<RefreshState>,
+    retry: Arc<tokio::sync::Notify>,
+}
+
 pub struct McpServer {
+    refresh: Option<Attachment>,
     engine: Arc<CodeIntelEngine>,
     tool_registry: ToolRegistry,
     config: ToolConfig,
@@ -102,6 +114,7 @@ impl McpServer {
             tool_registry: ToolRegistry::new(),
             config,
             client_info: Arc::new(Mutex::new(None)),
+            refresh: None,
         }
     }
 
@@ -122,20 +135,106 @@ impl McpServer {
             config.preset = preset_override;
         }
 
+        Self::with_config(engine, config)
+    }
+
+    /// Create an independent MCP session over a shared index.
+    #[must_use]
+    pub fn with_config(engine: Arc<CodeIntelEngine>, config: ToolConfig) -> Self {
         Self {
             engine,
             tool_registry: ToolRegistry::new(),
             config,
             client_info: Arc::new(Mutex::new(None)),
+            refresh: None,
+        }
+    }
+
+    /// Validate an attaching session's index while its MCP handshake remains available.
+    #[must_use]
+    pub fn while_refreshing<F, Fut>(mut self, validate: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<()>> + Send + 'static,
+    {
+        let (state, receiver) = tokio::sync::watch::channel(RefreshState::Checking);
+        let retry = Arc::new(tokio::sync::Notify::new());
+        self.refresh = Some(Attachment {
+            state: receiver,
+            retry: Arc::clone(&retry),
+        });
+        tokio::spawn(async move {
+            loop {
+                let runtime = tokio::runtime::Handle::current();
+                let validation = validate();
+                let task = tokio::task::spawn_blocking(move || runtime.block_on(validation));
+                let error = match task.await {
+                    Ok(Ok(())) => {
+                        state.send_replace(RefreshState::Ready);
+                        return;
+                    }
+                    Ok(Err(error)) => format!("{error:#}"),
+                    Err(error) => error.to_string(),
+                };
+                state.send_replace(RefreshState::Failed(error));
+                tokio::select! {
+                    _ = retry.notified() => { state.send_replace(RefreshState::Checking); }
+                    _ = state.closed() => return,
+                }
+            }
+        });
+        self
+    }
+
+    // A failed session must retry its complete attachment, including a requested
+    // watcher. A successful retry already reconciled every project in the group.
+    async fn retry_failed_attachment(&self) -> Option<Result<()>> {
+        let attachment = self.refresh.as_ref()?;
+        let mut state = attachment.state.clone();
+        if !matches!(*state.borrow_and_update(), RefreshState::Failed(_)) {
+            return None;
+        }
+        attachment.retry.notify_one();
+        while state.changed().await.is_ok() {
+            match &*state.borrow_and_update() {
+                RefreshState::Ready => return Some(Ok(())),
+                RefreshState::Failed(error) => return Some(Err(anyhow::anyhow!(error.clone()))),
+                RefreshState::Checking => {}
+            }
+        }
+        Some(Err(anyhow::anyhow!("Project index validation stopped")))
+    }
+
+    fn attachment_error(&self) -> Option<(i32, String)> {
+        match &*self.refresh.as_ref()?.state.borrow() {
+            RefreshState::Checking => Some((
+                -32001,
+                "EAGAIN: checking this session's project index. Retry shortly.".into(),
+            )),
+            RefreshState::Failed(error) => {
+                Some((-32000, format!("Project index unavailable: {error}")))
+            }
+            RefreshState::Ready => None,
         }
     }
 
     pub async fn run(&self) -> Result<()> {
         info!("MCP server starting on stdio");
 
-        let stdin = tokio::io::stdin();
-        let mut stdout = tokio::io::stdout();
-        let mut reader = tokio::io::BufReader::new(stdin);
+        self.run_stream(tokio::io::stdin(), tokio::io::stdout())
+            .await
+    }
+
+    /// Serve one newline-delimited JSON-RPC session until its input closes.
+    ///
+    /// # Errors
+    /// Returns an error when the transport fails or a response cannot be encoded.
+    pub async fn run_stream(
+        &self,
+        input: impl tokio::io::AsyncRead + Unpin,
+        mut output: impl tokio::io::AsyncWrite + Unpin,
+    ) -> Result<()> {
+        let mut reader = tokio::io::BufReader::new(input);
         let mut line = String::new();
 
         loop {
@@ -163,10 +262,10 @@ impl McpServer {
                     }
                 });
                 let response_str = serde_json::to_string(&error_response)?;
-                stdout
+                output
                     .write_all(format!("{}\n", response_str).as_bytes())
                     .await?;
-                stdout.flush().await?;
+                output.flush().await?;
                 continue;
             }
 
@@ -221,8 +320,8 @@ impl McpServer {
 
             let response_str = serde_json::to_string(&response)? + "\n";
             debug!("Sending: {}", response_str.trim());
-            stdout.write_all(response_str.as_bytes()).await?;
-            stdout.flush().await?;
+            output.write_all(response_str.as_bytes()).await?;
+            output.flush().await?;
         }
 
         Ok(())
@@ -301,7 +400,9 @@ impl McpServer {
             self.client_info.lock().ok().and_then(|guard| guard.clone());
 
         // Create tool filter with current config and engine options
-        let filter = ToolFilter::new(self.config.clone(), self.engine.options(), client_info);
+        let mut options = self.engine.options().clone();
+        options.watch_enabled = self.engine.watch_enabled();
+        let filter = ToolFilter::new(self.config.clone(), &options, client_info);
 
         // Get filtered list of enabled tools
         let enabled_tools = filter.get_enabled_tools();
@@ -347,17 +448,40 @@ impl McpServer {
             "get_metrics",
             "get_incremental_status",
         ];
-        if !STARTUP_TOOLS.contains(&tool_name) {
-            if let Some(message) = self.engine.indexing_progress_message() {
-                return JsonRpcResponse::error(id, -32001, &message);
+        let recovered = if tool_name == "reindex" {
+            self.retry_failed_attachment().await
+        } else {
+            None
+        };
+        if recovered.is_none() && !STARTUP_TOOLS.contains(&tool_name) {
+            if let Some((code, message)) = self.attachment_error() {
+                return JsonRpcResponse::error(id, code, &message);
+            }
+            if tool_name != "reindex" {
+                if let Some(message) = self.engine.indexing_progress_message() {
+                    return JsonRpcResponse::error(id, -32001, &message);
+                }
             }
         }
 
         // Dispatch to tool registry
-        let result: Result<String> = self
-            .tool_registry
-            .dispatch(tool_name, &self.engine, arguments)
-            .await;
+        let mut result = match recovered {
+            Some(Err(error)) => Err(error),
+            Some(Ok(())) if arguments.get("repo").and_then(Value::as_str).is_none() => {
+                Ok("Re-indexed all repositories".into())
+            }
+            _ => {
+                self.tool_registry
+                    .dispatch(tool_name, &self.engine, arguments)
+                    .await
+            }
+        };
+
+        if tool_name == "get_index_status" {
+            if let (Ok(status), Some((_, message))) = (&mut result, self.attachment_error()) {
+                status.push_str(&format!("\nSession status: {message}\n"));
+            }
+        }
 
         // Record metrics and log execution time
         let elapsed = start_time.elapsed();
@@ -394,6 +518,9 @@ impl McpServer {
     }
 
     async fn handle_resource_read(&self, id: Option<Value>, params: Value) -> JsonRpcResponse {
+        if let Some((code, message)) = self.attachment_error() {
+            return JsonRpcResponse::error(id, code, &message);
+        }
         let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
 
         match self.engine.read_resource(uri).await {
@@ -545,7 +672,61 @@ impl McpServer {
 mod tests {
     use super::*;
 
-    /// Test prompts/list returns both prompts
+    #[tokio::test]
+    async fn session_handshake_and_status_stay_responsive_while_validation_is_blocked(
+    ) -> anyhow::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let engine = Arc::new(CodeIntelEngine::new(fixture.path().join("cache"), vec![]).await?);
+        engine.complete_initialization().await?;
+        let release = Arc::new(tokio::sync::Notify::new());
+        let hold = Arc::clone(&release);
+        let server = McpServer::from_arc(engine, None).while_refreshing(move || {
+            let hold = Arc::clone(&hold);
+            async move {
+                hold.notified().await;
+                Ok(())
+            }
+        });
+        let request = |method: &str, params: Value| JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: Some(json!(1)),
+            method: method.into(),
+            params,
+        };
+        let deadline = std::time::Duration::from_secs(2);
+        for call in [
+            request("initialize", json!({})),
+            request("tools/list", json!({})),
+            request(
+                "tools/call",
+                json!({"name":"get_index_status","arguments":{}}),
+            ),
+        ] {
+            let reply = tokio::time::timeout(deadline, server.handle_request(call)).await?;
+            assert!(reply.result.is_some());
+        }
+        let query = || {
+            request(
+                "tools/call",
+                json!({"name":"get_project_structure","arguments":{"repo":"missing"}}),
+            )
+        };
+        let blocked = tokio::time::timeout(deadline, server.handle_request(query())).await?;
+        assert_eq!(blocked.error.unwrap().code, -32001);
+        release.notify_one();
+        tokio::time::timeout(deadline, async {
+            while server.attachment_error().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert_ne!(
+            server.handle_request(query()).await.error.unwrap().code,
+            -32001
+        );
+        Ok(())
+    }
+
     #[test]
     fn test_prompts_list() {
         // Create a mock response using handle_prompts_list logic

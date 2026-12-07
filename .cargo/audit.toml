@@ -1,5 +1,5 @@
 [advisories]
-# Reviewed for the 1.7.1 candidate with oxigraph 0.5.8 and quick-xml 0.37.5.
+# Reviewed for the 1.8.0 candidate with oxigraph 0.5.9 and quick-xml 0.37.5.
 # The dependency remains affected, but Narsil does not expose XML parsing:
 # RDF input is fixed to Turtle, and query/ask explicitly reject external
 # SERVICE evaluation even when a downstream crate enables Oxigraph HTTP.

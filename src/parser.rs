@@ -491,6 +491,7 @@ impl LanguageParser {
 
     /// Return the configured language for a supported source path.
     #[must_use]
+    #[cfg(feature = "native")]
     pub(crate) fn language_for_path(&self, path: &Path) -> Option<&str> {
         self.get_config(path)
             .map(|config| config.config.name.as_str())

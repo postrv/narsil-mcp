@@ -5,18 +5,18 @@
 //! - List files without cloning
 //! - Fetch specific files via GitHub API
 //! - Search code on GitHub
-//! - Manage temporary clones
+//! - Reuse durable, branch-specific local checkouts
 //! - Handle rate limiting and authentication
 //!
 //! This is a Phase 3 feature - remote repository support.
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use octocrab::Octocrab;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tempfile::TempDir;
 use tracing::{info, warn};
 
 use crate::validation;
@@ -53,7 +53,7 @@ impl RemoteRepo {
         let url = url.strip_prefix("github.com/").unwrap_or(url);
 
         // Split by slashes
-        let parts: Vec<&str> = url.split('/').collect();
+        let parts: Vec<&str> = url.trim_end_matches('/').split('/').collect();
 
         if parts.len() < 2 {
             return Err(anyhow!(
@@ -62,7 +62,10 @@ impl RemoteRepo {
         }
 
         let owner = parts[0].to_string();
-        let repo = parts[1].to_string();
+        let repo = parts[1]
+            .strip_suffix(".git")
+            .unwrap_or(parts[1])
+            .to_string();
 
         // Validate owner and repo names to prevent command injection
         validation::validate_github_component(&owner)
@@ -72,7 +75,7 @@ impl RemoteRepo {
 
         // Check for branch specification (tree/branch or refs/heads/branch)
         let branch = if parts.len() >= 4 && parts[2] == "tree" {
-            let branch_name = parts[3].to_string();
+            let branch_name = parts[3..].join("/");
             // Validate branch name to prevent command injection in git operations
             validation::validate_git_ref(&branch_name)
                 .map_err(|e| anyhow!("Invalid branch name '{}': {}", branch_name, e))?;
@@ -104,8 +107,8 @@ impl RemoteRepo {
 pub struct RemoteRepoManager {
     /// GitHub API client
     octocrab: Arc<Octocrab>,
-    /// Temporary directory for clones
-    temp_dir: TempDir,
+    /// Durable checkouts remain available to independently launched index owners.
+    checkout_dir: PathBuf,
     /// Map of repo identifier to local path
     cloned_repos: HashMap<String, PathBuf>,
 }
@@ -127,14 +130,9 @@ impl RemoteRepoManager {
                 .context("Failed to create GitHub client")?
         };
 
-        let temp_dir =
-            TempDir::new().context("Failed to create temporary directory for remote repos")?;
-
-        info!("Remote repository temp directory: {:?}", temp_dir.path());
-
         Ok(Self {
             octocrab: Arc::new(octocrab),
-            temp_dir,
+            checkout_dir: crate::config::private_data_directory("remotes")?,
             cloned_repos: HashMap::new(),
         })
     }
@@ -243,157 +241,92 @@ impl RemoteRepoManager {
         Ok(search_results)
     }
 
-    /// Clone a remote repository to a temporary location
-    /// Returns the path to the cloned repository
+    /// Materialize the remote branch in a durable checkout.
     pub async fn clone_repo(&mut self, remote: &RemoteRepo) -> Result<PathBuf> {
-        let identifier = remote.identifier();
-
-        // Check if already cloned
-        if let Some(path) = self.cloned_repos.get(&identifier) {
-            if path.exists() {
-                info!("Repository {} already cloned at {:?}", identifier, path);
-                return Ok(path.clone());
-            }
-        }
-
-        // Create subdirectory in temp for this repo
-        let repo_dir = self.temp_dir.path().join(&remote.repo);
-        std::fs::create_dir_all(&repo_dir).context("Failed to create repository directory")?;
-
-        info!("Cloning {} to {:?}", identifier, repo_dir);
-
-        // Use git command to clone (shallow clone for speed)
-        let mut cmd = tokio::process::Command::new("git");
-        cmd.arg("clone")
-            .arg("--depth=1") // Shallow clone
-            .arg("--single-branch");
-
-        if let Some(ref branch) = remote.branch {
-            cmd.arg("--branch").arg(branch);
-        }
-
-        cmd.arg(remote.clone_url())
-            .arg(&repo_dir)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped());
-
-        let output = cmd
-            .spawn()
-            .context("Failed to spawn git clone process")?
-            .wait_with_output()
-            .await
-            .context("Failed to wait for git clone")?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(anyhow!("Git clone failed: {}", stderr));
-        }
-
-        info!("Successfully cloned {} to {:?}", identifier, repo_dir);
-
-        // Store in map
-        self.cloned_repos.insert(identifier, repo_dir.clone());
-
-        Ok(repo_dir)
+        self.checkout(remote, &[]).await
     }
 
-    /// Perform a sparse checkout of specific directories
-    /// This is more efficient than cloning the entire repo
+    /// Materialize only the selected sparse patterns in a separate checkout.
     pub async fn sparse_checkout(
         &mut self,
         remote: &RemoteRepo,
         paths: &[&str],
     ) -> Result<PathBuf> {
-        let identifier = remote.identifier();
-        let repo_dir = self.temp_dir.path().join(&remote.repo);
-
-        std::fs::create_dir_all(&repo_dir).context("Failed to create repository directory")?;
-
-        info!(
-            "Sparse checkout of {} to {:?} (paths: {:?})",
-            identifier, repo_dir, paths
+        ensure!(
+            !paths.is_empty(),
+            "Provide at least one sparse checkout path"
         );
+        ensure!(
+            paths
+                .iter()
+                .all(|path| !path.is_empty() && !path.contains(['\r', '\n', '\0'])),
+            "Each sparse checkout pattern must be a single nonempty line"
+        );
+        self.checkout(remote, paths).await
+    }
 
-        // Initialize repo
-        let init_status = tokio::process::Command::new("git")
-            .arg("init")
-            .current_dir(&repo_dir)
-            .status()
-            .await
-            .context("Failed to git init")?;
+    async fn checkout(&mut self, remote: &RemoteRepo, patterns: &[&str]) -> Result<PathBuf> {
+        let identity = serde_json::to_vec(&(
+            remote.identifier().to_ascii_lowercase(),
+            &remote.branch,
+            patterns,
+        ))?;
+        let id = format!("{:x}", Sha256::digest(identity));
+        let group = self.checkout_dir.join(&id);
+        std::fs::create_dir_all(&group)?;
+        let checkout = group.join(remote.repo.to_ascii_lowercase());
+        let lock_path = group.join("checkout.lock");
+        let _lock = tokio::task::spawn_blocking(move || {
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(lock_path)?;
+            lock.lock()?;
+            std::io::Result::Ok(lock)
+        })
+        .await??;
 
-        if !init_status.success() {
-            return Err(anyhow!("Git init failed"));
-        }
-
-        // Enable sparse checkout
-        tokio::process::Command::new("git")
-            .args(["config", "core.sparseCheckout", "true"])
-            .current_dir(&repo_dir)
-            .status()
-            .await
-            .context("Failed to enable sparse checkout")?;
-
-        // Write sparse-checkout patterns
-        let sparse_file = repo_dir.join(".git/info/sparse-checkout");
-        std::fs::write(&sparse_file, paths.join("\n"))
-            .context("Failed to write sparse-checkout file")?;
-
-        // Add remote
-        tokio::process::Command::new("git")
-            .args(["remote", "add", "origin", &remote.clone_url()])
-            .current_dir(&repo_dir)
-            .status()
-            .await
-            .context("Failed to add remote")?;
-
-        // Pull with depth 1
-        let mut pull_cmd = tokio::process::Command::new("git");
-        pull_cmd
-            .args(["pull", "--depth=1", "origin"])
-            .current_dir(&repo_dir)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped());
-
-        if let Some(ref branch) = remote.branch {
-            pull_cmd.arg(branch);
-        } else {
-            pull_cmd.arg("main");
-        }
-
-        let output = pull_cmd
-            .spawn()
-            .context("Failed to spawn git pull")?
-            .wait_with_output()
-            .await
-            .context("Failed to wait for git pull")?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            // Try master branch if main failed
-            if remote.branch.is_none() && stderr.contains("main") {
-                let master_status = tokio::process::Command::new("git")
-                    .args(["pull", "--depth=1", "origin", "master"])
-                    .current_dir(&repo_dir)
-                    .status()
-                    .await?;
-
-                if !master_status.success() {
-                    return Err(anyhow!("Git pull failed for both main and master branches"));
-                }
-            } else {
-                return Err(anyhow!("Git pull failed: {}", stderr));
+        if checkout.exists() {
+            let reference = remote.branch.as_deref().unwrap_or("HEAD");
+            git(&checkout, &["fetch", "--depth=1", "origin", reference]).await?;
+            let head = git(&checkout, &["rev-parse", "HEAD"]).await?;
+            let fetched = git(&checkout, &["rev-parse", "FETCH_HEAD"]).await?;
+            if head != fetched {
+                ensure!(
+                    git(&checkout, &["status", "--porcelain"]).await?.is_empty(),
+                    "Remote checkout has local changes; resolve them before refreshing {}",
+                    checkout.display()
+                );
+                git(&checkout, &["checkout", "--detach", "FETCH_HEAD"]).await?;
             }
+        } else {
+            // Only a complete checkout becomes visible to an index owner.
+            let staging = tempfile::tempdir_in(&group)?;
+            let work = staging.path().join("tree");
+            let url = remote.clone_url();
+            let mut args = vec!["clone", "--depth=1", "--single-branch", "--no-checkout"];
+            if !patterns.is_empty() {
+                args.push("--filter=blob:none");
+            }
+            if let Some(branch) = remote.branch.as_deref() {
+                args.extend(["--branch", branch]);
+            }
+            args.extend(["--", &url, "tree"]);
+            git(staging.path(), &args).await?;
+            if !patterns.is_empty() {
+                git(&work, &["config", "core.sparseCheckout", "true"]).await?;
+                std::fs::write(
+                    work.join(".git/info/sparse-checkout"),
+                    format!("{}\n", patterns.join("\n")),
+                )?;
+            }
+            git(&work, &["checkout", "--detach", "HEAD"]).await?;
+            std::fs::rename(&work, &checkout)?;
         }
-
-        info!(
-            "Successfully sparse-checked out {} to {:?}",
-            identifier, repo_dir
-        );
-
-        self.cloned_repos.insert(identifier, repo_dir.clone());
-
-        Ok(repo_dir)
+        self.cloned_repos.insert(id, checkout.clone());
+        Ok(checkout)
     }
 
     /// Get statistics about cloned repositories
@@ -407,19 +340,37 @@ impl RemoteRepoManager {
         RemoteStats {
             cloned_count: self.cloned_repos.len(),
             total_size_bytes: total_size,
-            temp_dir: self.temp_dir.path().to_path_buf(),
+            temp_dir: self.checkout_dir.clone(),
         }
     }
 
-    /// Clean up all cloned repositories
+    /// Release this manager's checkout inventory. Other project owners may still use the files.
     pub fn cleanup(&mut self) {
         info!(
             "Cleaning up {} cloned repositories",
             self.cloned_repos.len()
         );
         self.cloned_repos.clear();
-        // TempDir will be cleaned up on drop
     }
+}
+
+/// Run git without using MCP stdout or waiting for interactive credentials.
+async fn git(directory: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let output = tokio::process::Command::new("git")
+        .args(args)
+        .current_dir(directory)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    ensure!(
+        output.status.success(),
+        "git {} failed: {}",
+        args.first().unwrap_or(&""),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(output.stdout)
 }
 
 /// Search result from GitHub code search

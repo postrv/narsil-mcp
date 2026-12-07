@@ -17,7 +17,7 @@ jobs:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     container: ${{ matrix.container }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -82,24 +82,17 @@ jobs:
       - name: Install NASM (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: |
-          choco install nasm -y --no-progress
-          $nasm = Get-ChildItem -Path "$env:ProgramFiles\NASM", "$env:ChocolateyInstall\lib\nasm" -Filter nasm.exe -Recurse -ErrorAction SilentlyContinue |
-            Select-Object -First 1
-          if (-not $nasm) {
-            throw "nasm.exe was not found after Chocolatey installation"
-          }
-          $nasm.Directory.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          & $nasm.FullName -v
+        run: ./scripts/setup-windows-nasm.ps1
 
       - name: Build release binary
-        run: |
-          if [ -n "${{ inputs.features }}" ]; then
-            cargo build --locked --release --target ${{ matrix.target }} --features "${{ inputs.features }}"
-          else
-            cargo build --locked --release --target ${{ matrix.target }}
-          fi
         shell: bash
+        env:
+          BUILD_TARGET: ${{ matrix.target }}
+          BUILD_FEATURES: ${{ inputs.features }}
+        run: |
+          features=()
+          if [[ -n "$BUILD_FEATURES" ]]; then features=(--features "$BUILD_FEATURES"); fi
+          cargo build --locked --release --target "$BUILD_TARGET" "${features[@]}"
 
       - name: Check Linux runtime linkage
         if: runner.os == 'Linux'
@@ -124,6 +117,32 @@ jobs:
           elif [[ "$BUILD_TARGET" == *"darwin"* ]]; then
             strip -x "target/$BUILD_TARGET/release/narsil-mcp"
           fi
+
+      - name: Verify macOS and Windows release binaries
+        if: runner.os != 'Linux'
+        shell: bash
+        env:
+          BUILD_TARGET: ${{ matrix.target }}
+          BINARY_NAME: ${{ matrix.binary }}
+        run: |
+          binary="target/$BUILD_TARGET/release/$BINARY_NAME"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            arch="${BUILD_TARGET%%-*}"
+            if [[ "$arch" == aarch64 ]]; then arch=arm64; fi
+            lipo "$binary" -verify_arch "$arch"
+          fi
+          host=$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
+          if [[ "$BUILD_TARGET" == "$host" ]]; then
+            expected=$(sed -n 's/^version = "\([^"]*\)"/narsil-mcp \1/p' Cargo.toml | head -1)
+            actual=$("$binary" --version | tr -d '\r')
+            echo "$actual"
+            test "$actual" = "$expected"
+          fi
+
+      - name: Exercise the PowerShell installer with the release executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/test-installer.ps1 -Binary ./target/${{ matrix.target }}/release/narsil-mcp.exe
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

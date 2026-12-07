@@ -114,6 +114,15 @@ Cargo.toml`,
     expect(mainRs.name).not.toContain('(');
   });
 
+  it('preserves Unicode filenames and strips only the displayed file size', async () => {
+    mockCallTool.mockResolvedValue({
+      success: true,
+      result: '📁 projet/\n  📘 été.ts (10B)\n  🐍 测试.py (7B)\n  ⚙️  🦀 (copy).c (0B)',
+    });
+    const nodes = await getProjectStructure('projet');
+    expect(nodes.map(n => n.path)).toEqual(['été.ts', '测试.py', ' 🦀 (copy).c']);
+  });
+
   it('builds correct paths for sibling directories (no concatenation)', async () => {
     mockCallTool.mockResolvedValue({
       success: true,
@@ -325,17 +334,14 @@ describe('findSymbols', () => {
   it('parses symbol output with standard format', async () => {
     mockCallTool.mockResolvedValue({
       success: true,
-      result: `## Symbols in test-repo
-- **main** (function) - src/main.rs:42
-- **Config** (struct) - src/config.rs:10
-- **parse** (function) - src/parser.rs:100`,
+      // Captured from find_symbols for a two-declaration Rust file.
+      result: '# Symbols in project\n\nFound 2 symbols\n\n## Structs\n\n- **Config** (`lib.rs:1`) pub struct Config;\n\n## Functions\n\n- **main** (`lib.rs:2`) pub fn main() {}',
     });
 
-    const result = await findSymbols('test-repo');
-    expect(result).toHaveLength(3);
-    expect(result[0]).toEqual({ name: 'main', kind: 'function', file: 'src/main.rs', line: 42 });
-    expect(result[1]).toEqual({ name: 'Config', kind: 'struct', file: 'src/config.rs', line: 10 });
-    expect(result[2]).toEqual({ name: 'parse', kind: 'function', file: 'src/parser.rs', line: 100 });
+    const result = await findSymbols('project');
+    expect(result).toHaveLength(2);
+    expect(result).toContainEqual({ name: 'main', kind: 'function', file: 'lib.rs', line: 2 });
+    expect(result).toContainEqual({ name: 'Config', kind: 'struct', file: 'lib.rs', line: 1 });
   });
 
   it('returns empty array for no matches', async () => {
@@ -374,6 +380,20 @@ describe('getIndexStatus', () => {
     expect(result.repos).toBe(3);
     expect(result.files).toBe(1500);
     expect(result.symbols).toBe(25000);
+  });
+
+  it('aggregates repository sections and reads enabled features from the server', async () => {
+    mockCallTool.mockResolvedValue({
+      success: true,
+      result: [
+        '## Initialization Status', '- **Progress**: 2/2 repositories (100%)',
+        '**Total Documents**: 3', '## Enabled Features', '- **Watch mode**: enabled',
+        '- **Git integration**: disabled', '## Repositories', '### first',
+        '- Files: 2', '- Symbols: 3', '### second', '- Files: 1', '- Symbols: 4',
+      ].join('\n'),
+    });
+    const status = await getIndexStatus();
+    expect(status).toMatchObject({ repos: 2, files: 3, symbols: 7, features: ['Watch mode'] });
   });
 
   it('returns zeros for unrecognized format', async () => {

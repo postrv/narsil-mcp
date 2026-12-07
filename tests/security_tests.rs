@@ -208,3 +208,23 @@ async fn test_check_type_errors_accepts_directory_path() {
     assert!(result.contains("**Files analyzed**: 1"));
     assert!(result.contains("**Functions analyzed**: 1"));
 }
+
+#[tokio::test]
+async fn project_tree_observes_project_ignore_rules() -> anyhow::Result<()> {
+    let fixture = TempDir::new()?;
+    let project = fixture.path().join("project");
+    let artifacts = project.join("local-artifacts");
+    fs::create_dir_all(&artifacts)?;
+    fs::write(project.join(".gitignore"), "local-artifacts/\n")?;
+    fs::write(project.join("lib.rs"), "fn indexed() {}")?;
+    fs::write(artifacts.join("unused.rs"), "fn generated() {}")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&artifacts, project.join("artifact-link"))?;
+    let engine = CodeIntelEngine::new(fixture.path().join("cache"), vec![project]).await?;
+    let tree = engine.get_project_structure("project", 4).await?;
+    assert!(
+        tree.contains("lib.rs") && !tree.contains("unused.rs"),
+        "{tree}"
+    );
+    Ok(())
+}

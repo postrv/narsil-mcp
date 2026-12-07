@@ -31,11 +31,11 @@
 //! assert_eq!(cache.get(&key), None);
 //! ```
 
-use dashmap::DashMap;
+use lru_slab::LruSlab;
 use parking_lot::Mutex;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Statistics for query cache operations
@@ -189,53 +189,43 @@ impl SearchOptions {
     }
 }
 
-/// A cached query entry with metadata and file dependencies
-#[derive(Debug, Clone)]
+/// The key map, recency list and reverse file index are updated together.
+#[derive(Default)]
+struct CacheState {
+    slots: HashMap<Arc<QueryCacheKey>, u32>,
+    entries: LruSlab<QueryCacheEntry>,
+    dependents: HashMap<String, HashSet<u32>>,
+    stats: QueryCacheStats,
+}
+
 struct QueryCacheEntry {
-    /// The cached result value
-    value: String,
-    /// When this entry was created
+    key: Arc<QueryCacheKey>,
+    value: Arc<String>,
     created_at: Instant,
-    /// Files that this cache entry depends on
-    dependent_files: HashSet<String>,
+    files: HashSet<String>,
 }
 
-impl QueryCacheEntry {
-    fn new(value: String, dependent_files: HashSet<String>) -> Self {
-        Self {
-            value,
-            created_at: Instant::now(),
-            dependent_files,
+impl CacheState {
+    fn remove(&mut self, slot: u32) -> Arc<String> {
+        let entry = self.entries.remove(slot);
+        self.slots.remove(&entry.key);
+        for file in entry.files {
+            if let Some(slots) = self.dependents.get_mut(&file) {
+                slots.remove(&slot);
+                if slots.is_empty() {
+                    self.dependents.remove(&file);
+                }
+            }
         }
-    }
-
-    fn is_expired(&self, ttl: Duration) -> bool {
-        self.created_at.elapsed() > ttl
+        entry.value
     }
 }
 
-/// Thread-safe query result cache with smart invalidation
-///
-/// This cache tracks dependencies between cache entries and files,
-/// allowing partial invalidation when files change. Only entries
-/// that depend on the changed file are invalidated.
+/// Thread-safe query results with constant-time LRU promotion and file invalidation.
 pub struct QueryCache {
-    /// The underlying concurrent map
-    store: DashMap<QueryCacheKey, QueryCacheEntry>,
-    /// Reverse index: file path -> cache keys that depend on it
-    file_dependencies: DashMap<String, HashSet<QueryCacheKey>>,
-    /// LRU tracking (most recent at back)
-    lru_order: Mutex<VecDeque<QueryCacheKey>>,
-    /// Maximum number of entries
+    state: Mutex<CacheState>,
     capacity: usize,
-    /// Time-to-live for entries
     ttl: Duration,
-    /// Statistics
-    hits: AtomicU64,
-    misses: AtomicU64,
-    evictions: AtomicU64,
-    expirations: AtomicU64,
-    invalidations: AtomicU64,
 }
 
 impl QueryCache {
@@ -253,16 +243,9 @@ impl QueryCache {
     pub fn new(capacity: usize, ttl: Duration) -> Self {
         assert!(capacity > 0, "Cache capacity must be greater than 0");
         Self {
-            store: DashMap::with_capacity(capacity),
-            file_dependencies: DashMap::new(),
-            lru_order: Mutex::new(VecDeque::with_capacity(capacity)),
+            state: Mutex::default(),
             capacity,
             ttl,
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
-            evictions: AtomicU64::new(0),
-            expirations: AtomicU64::new(0),
-            invalidations: AtomicU64::new(0),
         }
     }
 
@@ -283,31 +266,32 @@ impl QueryCache {
         value: String,
         dependent_files: Vec<String>,
     ) {
-        // Check if we need to evict before inserting
-        if !self.store.contains_key(&key) && self.store.len() >= self.capacity {
-            self.evict_lru();
+        let key = Arc::new(key);
+        let files: HashSet<_> = dependent_files.into_iter().collect();
+        let mut state = self.state.lock();
+        if let Some(slot) = state.slots.get(&key).copied() {
+            state.remove(slot);
+        } else if state.slots.len() == self.capacity {
+            if let Some(oldest) = state.entries.lru() {
+                state.remove(oldest);
+                state.stats.evictions += 1;
+            }
         }
-
-        let file_set: HashSet<String> = dependent_files.into_iter().collect();
-
-        // Update file dependency index
-        for file in &file_set {
-            self.file_dependencies
+        let slot = state.entries.vacant_key();
+        for file in &files {
+            state
+                .dependents
                 .entry(file.clone())
                 .or_default()
-                .insert(key.clone());
+                .insert(slot);
         }
-
-        // Update LRU order
-        {
-            let mut lru = self.lru_order.lock();
-            lru.retain(|k| k != &key);
-            lru.push_back(key.clone());
-        }
-
-        // Insert the entry
-        self.store
-            .insert(key, QueryCacheEntry::new(value, file_set));
+        state.slots.insert(Arc::clone(&key), slot);
+        state.entries.insert(QueryCacheEntry {
+            key,
+            value: Arc::new(value),
+            created_at: Instant::now(),
+            files,
+        });
     }
 
     /// Insert a value without file dependencies (repo-wide invalidation)
@@ -321,48 +305,34 @@ impl QueryCache {
     /// Updates the LRU order on successful retrieval.
     #[must_use]
     pub fn get(&self, key: &QueryCacheKey) -> Option<String> {
-        if let Some(entry) = self.store.get(key) {
-            // Check if expired
-            if entry.is_expired(self.ttl) {
-                drop(entry);
-                self.remove(key);
-                self.expirations.fetch_add(1, Ordering::Relaxed);
-                self.misses.fetch_add(1, Ordering::Relaxed);
+        let value = {
+            let mut state = self.state.lock();
+            let Some(slot) = state.slots.get(key).copied() else {
+                state.stats.misses += 1;
+                return None;
+            };
+            let entry = state.entries.get_mut(slot);
+            if entry.created_at.elapsed() > self.ttl {
+                state.remove(slot);
+                state.stats.expirations += 1;
+                state.stats.misses += 1;
                 return None;
             }
-
-            // Update LRU order
-            {
-                let mut lru = self.lru_order.lock();
-                lru.retain(|k| k != key);
-                lru.push_back(key.clone());
-            }
-
-            self.hits.fetch_add(1, Ordering::Relaxed);
-            Some(entry.value.clone())
-        } else {
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            None
-        }
+            let value = Arc::clone(&entry.value);
+            state.stats.hits += 1;
+            value
+        };
+        Some((*value).clone())
     }
 
-    /// Remove an entry from the cache
+    /// Remove an entry from the cache.
     pub fn remove(&self, key: &QueryCacheKey) -> Option<String> {
-        let removed = self.store.remove(key);
-
-        if let Some((_, entry)) = &removed {
-            // Clean up file dependency index
-            for file in &entry.dependent_files {
-                if let Some(mut keys) = self.file_dependencies.get_mut(file) {
-                    keys.remove(key);
-                }
-            }
-
-            let mut lru = self.lru_order.lock();
-            lru.retain(|k| k != key);
-        }
-
-        removed.map(|(_, entry)| entry.value)
+        let value = {
+            let mut state = self.state.lock();
+            let slot = *state.slots.get(key)?;
+            state.remove(slot)
+        };
+        Some(Arc::unwrap_or_clone(value))
     }
 
     /// Invalidate all cache entries that depend on the given file
@@ -372,93 +342,68 @@ impl QueryCache {
     ///
     /// Returns the number of entries invalidated.
     pub fn invalidate_for_file(&self, file_path: &str) -> usize {
-        let keys_to_remove: Vec<QueryCacheKey> =
-            if let Some(keys) = self.file_dependencies.get(file_path) {
-                keys.iter().cloned().collect()
-            } else {
-                Vec::new()
-            };
-
-        let count = keys_to_remove.len();
-        for key in keys_to_remove {
-            self.remove(&key);
-            self.invalidations.fetch_add(1, Ordering::Relaxed);
+        let mut state = self.state.lock();
+        let slots = state.dependents.remove(file_path).unwrap_or_default();
+        let count = slots.len();
+        for slot in slots {
+            state.remove(slot);
         }
-
-        // Clean up the file dependency entry
-        self.file_dependencies.remove(file_path);
-
+        state.stats.invalidations += count as u64;
         count
     }
 
     /// Invalidate all cache entries for a specific repository
     pub fn invalidate_for_repo(&self, repo: &str) {
-        let keys_to_remove: Vec<QueryCacheKey> = self
-            .store
-            .iter()
-            .filter(|entry| entry.key().repo == repo)
-            .map(|entry| entry.key().clone())
-            .collect();
+        self.invalidate_matching(|key| key.repo == repo);
+    }
 
-        for key in keys_to_remove {
-            self.remove(&key);
-            self.invalidations.fetch_add(1, Ordering::Relaxed);
+    pub(crate) fn invalidate_matching(&self, matches: impl Fn(&QueryCacheKey) -> bool) {
+        let mut state = self.state.lock();
+        let slots: Vec<_> = state
+            .slots
+            .iter()
+            .filter_map(|(key, slot)| matches(key).then_some(*slot))
+            .collect();
+        state.stats.invalidations += slots.len() as u64;
+        for slot in slots {
+            state.remove(slot);
         }
     }
 
-    /// Clear all entries from the cache
+    /// Clear all entries while retaining cumulative statistics.
     pub fn clear(&self) {
-        self.store.clear();
-        self.file_dependencies.clear();
-        self.lru_order.lock().clear();
+        let mut state = self.state.lock();
+        state.slots.clear();
+        state.dependents.clear();
+        state.entries = LruSlab::new();
     }
 
     /// Get the current number of entries in the cache
     #[must_use]
     pub fn len(&self) -> usize {
-        self.store.len()
+        self.state.lock().slots.len()
     }
 
     /// Check if the cache is empty
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.store.is_empty()
+        self.state.lock().slots.is_empty()
     }
 
     /// Get cache statistics
     #[must_use]
     pub fn stats(&self) -> QueryCacheStats {
+        let state = self.state.lock();
         QueryCacheStats {
-            hits: self.hits.load(Ordering::Relaxed),
-            misses: self.misses.load(Ordering::Relaxed),
-            evictions: self.evictions.load(Ordering::Relaxed),
-            expirations: self.expirations.load(Ordering::Relaxed),
-            invalidations: self.invalidations.load(Ordering::Relaxed),
-            size: self.store.len(),
+            size: state.slots.len(),
             capacity: self.capacity,
+            ..state.stats.clone()
         }
     }
 
-    /// Reset statistics counters
+    /// Reset statistics counters.
     pub fn reset_stats(&self) {
-        self.hits.store(0, Ordering::Relaxed);
-        self.misses.store(0, Ordering::Relaxed);
-        self.evictions.store(0, Ordering::Relaxed);
-        self.expirations.store(0, Ordering::Relaxed);
-        self.invalidations.store(0, Ordering::Relaxed);
-    }
-
-    /// Evict the least recently used entry
-    fn evict_lru(&self) {
-        let key_to_remove = {
-            let mut lru = self.lru_order.lock();
-            lru.pop_front()
-        };
-
-        if let Some(key) = key_to_remove {
-            self.remove(&key);
-            self.evictions.fetch_add(1, Ordering::Relaxed);
-        }
+        self.state.lock().stats = QueryCacheStats::default();
     }
 
     /// Prune expired entries
@@ -466,23 +411,22 @@ impl QueryCache {
     /// This can be called periodically to clean up expired entries
     /// without waiting for them to be accessed.
     pub fn prune_expired(&self) {
-        let expired_keys: Vec<QueryCacheKey> = self
-            .store
+        let mut state = self.state.lock();
+        let expired: Vec<_> = state
+            .entries
             .iter()
-            .filter(|entry| entry.value().is_expired(self.ttl))
-            .map(|entry| entry.key().clone())
+            .filter_map(|(slot, entry)| (entry.created_at.elapsed() > self.ttl).then_some(slot))
             .collect();
-
-        for key in expired_keys {
-            self.remove(&key);
-            self.expirations.fetch_add(1, Ordering::Relaxed);
+        state.stats.expirations += expired.len() as u64;
+        for slot in expired {
+            state.remove(slot);
         }
     }
 
     /// Get the number of files being tracked for invalidation
     #[must_use]
     pub fn tracked_files_count(&self) -> usize {
-        self.file_dependencies.len()
+        self.state.lock().dependents.len()
     }
 }
 
@@ -886,9 +830,35 @@ mod tests {
 
         // Old file dependency should not affect this entry anymore
         let invalidated = cache.invalidate_for_file("src/a.rs");
-        // Note: The old file dependency might still be in the index
-        // This test documents current behavior - ideally it would be 0
-        assert!(invalidated <= 1);
+        assert_eq!(invalidated, 0);
+        assert_eq!(cache.get(&key).as_deref(), Some("result2"));
+        assert_eq!(cache.tracked_files_count(), 1);
+        assert_eq!(cache.invalidate_for_file("src/b.rs"), 1);
+        assert_eq!(cache.tracked_files_count(), 0);
+    }
+
+    #[test]
+    fn concurrent_writes_keep_capacity_and_file_links_consistent() {
+        let cache = QueryCache::new(8, Duration::from_secs(60));
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for worker in 0..8 {
+                let cache = &cache;
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    for item in 0..32 {
+                        let name = format!("{worker}-{item}");
+                        let key = QueryCacheKey::symbol_lookup("repo", &name);
+                        cache.insert_with_files(key, name.clone(), vec![name]);
+                    }
+                });
+            }
+        });
+        let stats = cache.stats();
+        assert_eq!(stats.size, 8);
+        assert_eq!(stats.evictions, 8 * 32 - 8);
+        assert_eq!(cache.tracked_files_count(), 8);
     }
 
     #[test]

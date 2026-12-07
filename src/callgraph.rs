@@ -108,6 +108,86 @@ impl CallGraph {
         Ok(())
     }
 
+    /// Extract file-local facts without retaining a syntax tree. References to other
+    /// files remain unresolved until their declarations have been collected.
+    #[cfg(feature = "native")]
+    pub(crate) fn extract_file_nodes(
+        path: &str,
+        source: &str,
+        tree: &Tree,
+    ) -> Result<Vec<CallNode>> {
+        let local = Self::new();
+        local.extract_functions(path, source, tree)?;
+        local.extract_calls(path, source, tree)?;
+        let prefix = format!("{path}::");
+        Ok(local
+            .nodes
+            .into_iter()
+            .map(|(_, mut node)| {
+                node.called_by.clear();
+                for edge in &mut node.calls {
+                    if let Some(name) = edge.target.strip_prefix(&prefix) {
+                        edge.target = name.to_owned();
+                    }
+                }
+                node
+            })
+            .collect())
+    }
+
+    /// Link persisted outgoing calls against the current project definitions.
+    #[must_use]
+    #[cfg(feature = "native")]
+    pub(crate) fn from_file_nodes<'a>(nodes: impl Iterator<Item = &'a CallNode>) -> Self {
+        let graph = Self::new();
+        let mut candidates: HashMap<&str, Vec<String>> = HashMap::new();
+        let mut pending = Vec::new();
+        for node in nodes {
+            let key = Self::qualified_key(&node.file_path, &node.name);
+            candidates.entry(&node.name).or_default().push(key.clone());
+            let mut definition = node.clone();
+            pending.push((key.clone(), std::mem::take(&mut definition.calls)));
+            definition.called_by.clear();
+            graph
+                .file_functions
+                .entry(node.file_path.clone())
+                .or_default()
+                .push(key.clone());
+            graph.nodes.insert(key, definition);
+        }
+        for names in candidates.values_mut() {
+            names.sort();
+        }
+        for (caller, edges) in pending {
+            for mut edge in edges {
+                let qualified = Self::qualified_key(&edge.file_path, &edge.target);
+                edge.target = if graph.nodes.contains_key(&qualified) {
+                    qualified
+                } else {
+                    Self::choose_callee(
+                        &edge.target,
+                        edge.scope_hint.as_deref(),
+                        candidates
+                            .get(edge.target.as_str())
+                            .map(Vec::as_slice)
+                            .unwrap_or_default(),
+                    )
+                };
+                if let Some(mut target) = graph.nodes.get_mut(&edge.target) {
+                    target.called_by.push(CallEdge {
+                        target: caller.clone(),
+                        scope_hint: None,
+                        ..edge.clone()
+                    });
+                }
+                if let Some(mut source) = graph.nodes.get_mut(&caller) {
+                    source.calls.push(edge);
+                }
+            }
+        }
+        graph
+    }
+
     /// Create a qualified key for the DashMap: "file_path::function_name"
     fn qualified_key(file_path: &str, name: &str) -> String {
         format!("{}::{}", file_path, name)
@@ -413,34 +493,24 @@ impl CallGraph {
             .map(|entry| entry.key().clone())
             .collect();
 
-        match candidates.len() {
-            0 => bare_name.to_string(),
-            1 => candidates.remove(0),
-            _ => {
-                // 3. If scope_hint present, try to narrow down
-                if let Some(scope) = scope_hint {
-                    // Extract the file_path part from qualified keys (everything before ::)
-                    let scope_matches: Vec<&String> = candidates
-                        .iter()
-                        .filter(|key| {
-                            if let Some(file_part) = key.rsplit_once("::").map(|(f, _)| f) {
-                                Self::scope_matches_file_path(scope, file_part)
-                            } else {
-                                false
-                            }
-                        })
-                        .collect();
+        candidates.sort();
+        Self::choose_callee(bare_name, scope_hint, &candidates)
+    }
 
-                    if scope_matches.len() == 1 {
-                        return scope_matches[0].clone();
-                    }
-                }
-
-                // 4. Deterministic fallback: sort alphabetically, pick first
-                candidates.sort();
-                candidates.remove(0)
+    fn choose_callee(bare_name: &str, scope: Option<&str>, sorted: &[String]) -> String {
+        if let Some(scope) = scope {
+            let mut matches = sorted.iter().filter(|key| {
+                key.rsplit_once("::")
+                    .is_some_and(|(path, _)| Self::scope_matches_file_path(scope, path))
+            });
+            if let (Some(selected), None) = (matches.next(), matches.next()) {
+                return selected.clone();
             }
         }
+        sorted
+            .first()
+            .cloned()
+            .unwrap_or_else(|| bare_name.to_string())
     }
 
     /// Extract the scope qualifier from a scoped call expression.

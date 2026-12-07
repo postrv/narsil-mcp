@@ -6,6 +6,11 @@
 //! - License compliance checking and compatibility analysis
 //! - Package manager support for Cargo.toml, package.json, requirements.txt, go.mod
 
+#[cfg(feature = "native")]
+pub(crate) mod osv;
+#[cfg(feature = "native")]
+pub use osv::AdvisoryScan;
+
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -391,58 +396,53 @@ impl SupplyChainAnalyzer {
 
     /// Phase D3: Parse package-lock.json content for dependencies with licenses
     ///
-    /// Supports lockfileVersion 2 and 3 formats which include license information
-    /// in the "packages" object. Each package entry can have a "license" field.
+    /// Reads the nested dependency tree in npm v1 and installed package entries
+    /// (including licenses when supplied) in npm v2 and v3.
     pub fn parse_package_lock_content(&self, content: &str) -> Result<Vec<Dependency>, String> {
         let parsed: serde_json::Value = serde_json::from_str(content)
             .map_err(|e| format!("Failed to parse package-lock.json: {}", e))?;
 
         let mut deps = Vec::new();
 
-        // Parse "packages" object (lockfileVersion 2 and 3)
         if let Some(packages) = parsed.get("packages").and_then(|v| v.as_object()) {
             for (key, value) in packages {
-                // Skip the root project entry (empty key or just "")
-                if key.is_empty() {
-                    continue;
+                // Workspace descriptors and the root package are not installations.
+                if let Some((_, installed_name)) = key.rsplit_once("node_modules/") {
+                    deps.push(Self::npm_lock_dependency(installed_name, value));
                 }
-
-                // Extract package name from the key (e.g., "node_modules/lodash" -> "lodash")
-                let name = key.strip_prefix("node_modules/").unwrap_or(key).to_string();
-
-                // Skip nested node_modules (scoped packages are ok)
-                if name.contains("node_modules/") {
-                    continue;
-                }
-
-                let version = value
-                    .get("version")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("*")
-                    .to_string();
-
-                let license = value
-                    .get("license")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-
-                let dev = value.get("dev").and_then(|v| v.as_bool()).unwrap_or(false);
-
-                let optional = value
-                    .get("optional")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-
-                let mut dep = Dependency::new(&name, &version, Ecosystem::Npm);
-                dep.license = license;
-                dep.dev_dependency = dev;
-                dep.optional = optional;
-                dep.source = Some("https://registry.npmjs.org".to_string());
-                deps.push(dep);
             }
+        } else if let Some(packages) = parsed.get("dependencies").and_then(|v| v.as_object()) {
+            // npm v1 represents nested installed versions as a dependency tree.
+            let mut pending = vec![packages];
+            while let Some(packages) = pending.pop() {
+                for (name, value) in packages {
+                    deps.push(Self::npm_lock_dependency(name, value));
+                    if let Some(nested) = value.get("dependencies").and_then(|v| v.as_object()) {
+                        pending.push(nested);
+                    }
+                }
+            }
+        } else if parsed.get("lockfileVersion").and_then(|v| v.as_u64()) != Some(1) {
+            return Err("Invalid npm lockfile: expected a packages or dependencies object".into());
         }
 
         Ok(deps)
+    }
+
+    fn npm_lock_dependency(name: &str, value: &serde_json::Value) -> Dependency {
+        let name = value["name"].as_str().unwrap_or(name);
+        let version = value["version"].as_str().unwrap_or("*");
+        let mut dep = Dependency::new(name, version, Ecosystem::Npm);
+        dep.license = value["license"].as_str().map(String::from);
+        dep.dev_dependency = value["dev"].as_bool().unwrap_or(false);
+        dep.optional = value["optional"].as_bool().unwrap_or(false);
+        dep.source = Some(
+            value["resolved"]
+                .as_str()
+                .unwrap_or("https://registry.npmjs.org")
+                .to_owned(),
+        );
+        dep
     }
 
     fn init_licenses(&mut self) {
@@ -952,6 +952,14 @@ impl SupplyChainAnalyzer {
             }
         }
 
+        // Overrides may substitute a local checkout or a different registry package.
+        // Only the resolved lockfile can establish their advisory identity.
+        if parsed.get("patch").is_some() || parsed.get("replace").is_some() {
+            for dep in &mut deps {
+                dep.source = None;
+            }
+        }
+
         // Enrich with known license information
         self.enrich_crate_licenses(&mut deps);
 
@@ -990,10 +998,24 @@ impl SupplyChainAnalyzer {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        let mut dep = Dependency::new(name, &version, Ecosystem::Cargo);
+        let registry_name = value
+            .get("package")
+            .and_then(|v| v.as_str())
+            .unwrap_or(name);
+        let mut dep = Dependency::new(registry_name, &version, Ecosystem::Cargo);
         dep.dev_dependency = is_dev;
         dep.optional = optional;
-        dep.source = Some("https://crates.io".to_string());
+        dep.source = Some(
+            ["path", "git", "registry"]
+                .into_iter()
+                .find_map(|key| {
+                    value
+                        .get(key)
+                        .and_then(|v| v.as_str())
+                        .map(|source| format!("{key}:{source}"))
+                })
+                .unwrap_or_else(|| "https://crates.io".into()),
+        );
 
         Ok(dep)
     }
@@ -1009,23 +1031,27 @@ impl SupplyChainAnalyzer {
 
         let mut deps = Vec::new();
 
-        if let Some(packages) = parsed.get("package").and_then(|v| v.as_array()) {
-            for pkg in packages {
-                let name = pkg.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let version = pkg.get("version").and_then(|v| v.as_str()).unwrap_or("");
-                let source = pkg.get("source").and_then(|v| v.as_str()).map(String::from);
-                let checksum = pkg
-                    .get("checksum")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-
-                if !name.is_empty() {
-                    let mut dep = Dependency::new(name, version, Ecosystem::Cargo);
-                    dep.source = source;
-                    dep.checksum = checksum;
-                    deps.push(dep);
-                }
-            }
+        let packages = parsed
+            .get("package")
+            .and_then(|v| v.as_array())
+            .ok_or("Invalid Cargo.lock: expected package entries")?;
+        for pkg in packages {
+            let name = pkg
+                .get("name")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or("Invalid Cargo.lock: package name missing")?;
+            let version = pkg
+                .get("version")
+                .and_then(|v| v.as_str())
+                .ok_or("Invalid Cargo.lock: package version missing")?;
+            let mut dep = Dependency::new(name, version, Ecosystem::Cargo);
+            dep.source = pkg.get("source").and_then(|v| v.as_str()).map(String::from);
+            dep.checksum = pkg
+                .get("checksum")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            deps.push(dep);
         }
 
         // Enrich with known license information
@@ -1098,6 +1124,10 @@ impl SupplyChainAnalyzer {
         let content = std::fs::read_to_string(path)
             .map_err(|e| format!("Failed to read requirements.txt: {}", e))?;
 
+        self.parse_requirements_content(&content)
+    }
+
+    fn parse_requirements_content(&self, content: &str) -> Result<Vec<Dependency>, String> {
         let mut deps = Vec::new();
 
         for line in content.lines() {
@@ -1160,6 +1190,10 @@ impl SupplyChainAnalyzer {
         let content =
             std::fs::read_to_string(path).map_err(|e| format!("Failed to read go.mod: {}", e))?;
 
+        Ok(self.parse_go_mod_content(&content))
+    }
+
+    fn parse_go_mod_content(&self, content: &str) -> Vec<Dependency> {
         let mut deps = Vec::new();
         let mut in_require = false;
 
@@ -1216,7 +1250,7 @@ impl SupplyChainAnalyzer {
             }
         }
 
-        Ok(deps)
+        deps
     }
 
     /// Generate SBOM in specified format
@@ -1443,11 +1477,28 @@ impl SupplyChainAnalyzer {
         }
     }
 
-    /// Check dependencies for vulnerabilities using OSV API
+    /// Query OSV for exact, supported package versions and report skipped entries.
+    ///
+    /// # Errors
+    /// Returns an error when OSV is unavailable or supplies an incomplete response.
+    #[cfg(feature = "native")]
+    pub async fn check_advisories(&self, deps: &[Dependency]) -> anyhow::Result<AdvisoryScan> {
+        osv::scan(deps).await
+    }
+
+    /// Match the historical offline sample bundled with earlier library versions.
+    #[deprecated(
+        note = "Limited historical examples only. Use check_advisories for current OSV results."
+    )]
+    #[must_use]
     pub fn check_vulnerabilities(&self, deps: &[Dependency]) -> Vec<DependencyVuln> {
+        self.match_historical_sample(deps)
+    }
+
+    fn match_historical_sample(&self, deps: &[Dependency]) -> Vec<DependencyVuln> {
         deps.iter()
             .filter_map(|dep| {
-                let vulns = self.query_osv(dep);
+                let vulns = self.get_known_vulnerabilities(dep);
                 if vulns.is_empty() {
                     None
                 } else {
@@ -1472,16 +1523,6 @@ impl SupplyChainAnalyzer {
                 }
             })
             .collect()
-    }
-
-    /// Query OSV API for vulnerabilities
-    fn query_osv(&self, dep: &Dependency) -> Vec<Vulnerability> {
-        // In a real implementation, this would make HTTP requests to:
-        // https://api.osv.dev/v1/query
-        // POST { "package": { "name": "...", "ecosystem": "..." }, "version": "..." }
-
-        // For now, return built-in known vulnerabilities for demonstration
-        self.get_known_vulnerabilities(dep)
     }
 
     /// Get known vulnerabilities from built-in database
@@ -2132,7 +2173,7 @@ tokio = "1.0"
         let analyzer = SupplyChainAnalyzer::new();
         let deps = vec![Dependency::new("lodash", "4.17.0", Ecosystem::Npm)];
 
-        let vulns = analyzer.check_vulnerabilities(&deps);
+        let vulns = analyzer.match_historical_sample(&deps);
 
         assert_eq!(vulns.len(), 1);
         assert_eq!(vulns[0].dependency.name, "lodash");
@@ -2148,7 +2189,7 @@ tokio = "1.0"
         let analyzer = SupplyChainAnalyzer::new();
         let deps = vec![Dependency::new("lodash", "4.17.21", Ecosystem::Npm)];
 
-        let vulns = analyzer.check_vulnerabilities(&deps);
+        let vulns = analyzer.match_historical_sample(&deps);
         assert!(vulns.is_empty());
     }
 
@@ -2166,7 +2207,7 @@ tokio = "1.0"
         let analyzer = SupplyChainAnalyzer::new();
         let deps = vec![Dependency::new("requests", "2.28.0", Ecosystem::PyPI)];
 
-        let vulns = analyzer.check_vulnerabilities(&deps);
+        let vulns = analyzer.match_historical_sample(&deps);
         assert_eq!(vulns.len(), 1);
         assert!(vulns[0]
             .vulnerabilities
@@ -2179,7 +2220,7 @@ tokio = "1.0"
         let analyzer = SupplyChainAnalyzer::new();
         let deps = vec![Dependency::new("regex", "1.5.0", Ecosystem::Cargo)];
 
-        let vulns = analyzer.check_vulnerabilities(&deps);
+        let vulns = analyzer.match_historical_sample(&deps);
         assert_eq!(vulns.len(), 1);
         assert!(vulns[0]
             .vulnerabilities
@@ -2274,7 +2315,7 @@ tokio = "1.0"
         let analyzer = SupplyChainAnalyzer::new();
         let deps = vec![Dependency::new("lodash", "4.17.0", Ecosystem::Npm)];
 
-        let vulns = analyzer.check_vulnerabilities(&deps);
+        let vulns = analyzer.match_historical_sample(&deps);
         let upgrades = analyzer.find_upgrade_path(&vulns);
 
         assert_eq!(upgrades.len(), 1);

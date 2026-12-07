@@ -32,6 +32,13 @@ function run(command, args, cwd = prefix, input) {
 }
 const npm = (args, cwd) => run(process.execPath, [npmCli, ...config, ...args], cwd);
 
+function pack(dir) {
+  const output = JSON.parse(npm(["pack", "--ignore-scripts", "--json", "--pack-destination", root], dir));
+  const [result] = Object.values(output);
+  assert(result && result.filename && result.files, "npm pack must identify the produced archive");
+  return result;
+}
+
 async function checkForwardedSignal(launcher) {
   const child = spawn(process.execPath, [launcher, "-e", "console.log('ready'); setTimeout(() => process.exit(99), 10000)"], {
     stdio: ["ignore", "pipe", "pipe"], detached: true,
@@ -56,7 +63,7 @@ async function checkForwardedSignal(launcher) {
 }
 
 try {
-  const packed = JSON.parse(npm(["pack", "--ignore-scripts", "--json", "--pack-destination", root], packageDir))[0];
+  const packed = pack(packageDir);
   const manifest = JSON.parse(readFileSync(join(packageDir, "package.json")));
   const binTarget = manifest.bin["narsil-mcp"];
   assert(packed.files.some(({ path }) => path === binTarget), "npm tarball must include its declared bin target before postinstall");
@@ -93,7 +100,7 @@ try {
     assert.equal(signaled.signal, "SIGTERM");
     await checkForwardedSignal(launcher);
   }
-  const repacked = JSON.parse(npm(["pack", "--ignore-scripts", "--json", "--pack-destination", root], installed))[0];
+  const repacked = pack(installed);
   assert(!repacked.files.some(({ path }) => path.startsWith("vendor/")), "npm pack must exclude downloaded platform-specific bytes");
   assert(repacked.files.some(({ path }) => path === binTarget));
   console.log("PASS packed launcher, clean npm command, missing-runtime error, argv/stdio/exit, signals (Unix), and portable repack");

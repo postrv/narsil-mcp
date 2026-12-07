@@ -28,7 +28,8 @@
           pname = "narsil-mcp-frontend";
           inherit version;
           src = ./frontend;
-          npmDepsHash = "sha256-zwO2ek9o4QMJ9jeTzPVGZzgG46NEpHEnpE5OMiXXixQ=";
+          npmDeps = pkgs.importNpmLock { npmRoot = ./frontend; };
+          npmConfigHook = pkgs.importNpmLock.npmConfigHook;
           # The build script is "tsc -b && vite build"
           buildPhase = ''
             npm run build

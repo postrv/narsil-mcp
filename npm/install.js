@@ -8,8 +8,8 @@
 const https = require("https");
 const fs = require("fs");
 const path = require("path");
-const { execSync } = require("child_process");
-const zlib = require("zlib");
+const { execFileSync } = require("child_process");
+const { createHash } = require("node:crypto");
 
 const PACKAGE_VERSION = require("./package.json").version;
 const REPO = "postrv/narsil-mcp";
@@ -58,67 +58,26 @@ function getTargetInfo() {
 }
 
 // Download file with redirect handling
-function download(url) {
+function download(url, redirects = 0) {
   return new Promise((resolve, reject) => {
     const request = https.get(url, { headers: { "User-Agent": "narsil-mcp-npm" } }, (response) => {
-      // Handle redirects
       if (response.statusCode >= 300 && response.statusCode < 400 && response.headers.location) {
-        return download(response.headers.location).then(resolve).catch(reject);
+        response.resume();
+        if (redirects >= 5) return reject(new Error("Too many download redirects"));
+        return resolve(download(new URL(response.headers.location, url), redirects + 1));
       }
-
       if (response.statusCode !== 200) {
-        reject(new Error(`Download failed: HTTP ${response.statusCode}`));
-        return;
+        response.resume();
+        return reject(new Error(`Download failed: HTTP ${response.statusCode}`));
       }
-
       const chunks = [];
-      response.on("data", (chunk) => chunks.push(chunk));
+      response.on("data", chunk => chunks.push(chunk));
       response.on("end", () => resolve(Buffer.concat(chunks)));
       response.on("error", reject);
     });
-
     request.on("error", reject);
-    request.setTimeout(60000, () => {
-      request.destroy();
-      reject(new Error("Download timeout"));
-    });
+    request.setTimeout(60000, () => request.destroy(new Error("Download timed out")));
   });
-}
-
-// Extract tar.gz archive
-function extractTarGz(buffer, destDir) {
-  const gunzip = zlib.createGunzip();
-  const tarPath = path.join(destDir, "archive.tar");
-
-  // Write decompressed data
-  const decompressed = zlib.gunzipSync(buffer);
-  fs.writeFileSync(tarPath, decompressed);
-
-  // Extract using tar command (available on all platforms now)
-  try {
-    execSync(`tar -xf "${tarPath}" -C "${destDir}"`, { stdio: "pipe" });
-    fs.unlinkSync(tarPath);
-  } catch (err) {
-    // Fallback: manual tar extraction for Node 18+
-    const tar = require("child_process");
-    throw new Error(`Failed to extract tar: ${err.message}`);
-  }
-}
-
-// Extract zip archive (Windows)
-function extractZip(buffer, destDir) {
-  const zipPath = path.join(destDir, "archive.zip");
-  fs.writeFileSync(zipPath, buffer);
-
-  try {
-    // Use PowerShell on Windows
-    execSync(`powershell -Command "Expand-Archive -Force '${zipPath}' '${destDir}'"`, {
-      stdio: "pipe",
-    });
-    fs.unlinkSync(zipPath);
-  } catch (err) {
-    throw new Error(`Failed to extract zip: ${err.message}`);
-  }
 }
 
 async function main() {
@@ -140,29 +99,27 @@ async function main() {
   console.log(`Downloading from: ${downloadUrl}`);
 
   try {
-    const buffer = await download(downloadUrl);
-    console.log(`Downloaded ${(buffer.length / 1024 / 1024).toFixed(2)} MB`);
-
-    // Extract archive
-    console.log("Extracting...");
-    if (target.extension === "tar.gz") {
-      extractTarGz(buffer, binDir);
-    } else {
-      extractZip(buffer, binDir);
+    const [buffer, checksum] = await Promise.all([download(downloadUrl), download(downloadUrl + ".sha256")]);
+    const expected = checksum.toString("utf8").trim().split(/\s+/)[0];
+    if (createHash("sha256").update(buffer).digest("hex") !== expected) {
+      throw new Error("Release archive checksum mismatch");
     }
-
-    // Make binary executable (Unix)
-    if (process.platform !== "win32") {
-      fs.chmodSync(binaryPath, 0o755);
-    }
-
-    // Verify binary works
-    console.log("Verifying installation...");
+    const staging = fs.mkdtempSync(path.join(binDir, ".install-"));
     try {
-      const version = execSync(`"${binaryPath}" --version`, { encoding: "utf8" }).trim();
+      const archive = path.join(staging, assetName);
+      fs.writeFileSync(archive, buffer);
+      // Windows ships bsdtar, which accepts ZIP as well as tar.gz archives.
+      const tar = process.platform === "win32" ? path.join(process.env.SystemRoot, "System32", "tar.exe") : "tar";
+      execFileSync(tar, ["-xf", archive, "-C", staging, BINARY_NAME], { stdio: "pipe" });
+      const candidate = path.join(staging, BINARY_NAME);
+      if (!fs.lstatSync(candidate).isFile()) throw new Error("Missing native executable in release archive");
+      fs.chmodSync(candidate, 0o755);
+      const version = execFileSync(candidate, ["--version"], { encoding: "utf8", timeout: 10000 }).trim();
+      if (version !== `narsil-mcp ${PACKAGE_VERSION}`) throw new Error(`Unexpected executable version: ${version}`);
+      fs.renameSync(candidate, binaryPath);
       console.log(`Installed: ${version}`);
-    } catch (verifyErr) {
-      console.warn("Warning: Could not verify binary version");
+    } finally {
+      fs.rmSync(staging, { recursive: true, force: true });
     }
 
     // Print quick start guide
@@ -190,8 +147,8 @@ QUICK START - Claude Code:
      {
        "mcpServers": {
          "narsil-mcp": {
-           "command": "npx",
-           "args": ["narsil-mcp", "--repos", ".", "--git", "--call-graph"]
+           "command": "narsil-mcp",
+           "args": ["--repos", ".", "--git", "--call-graph"]
          }
        }
      }

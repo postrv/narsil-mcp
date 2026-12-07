@@ -19,15 +19,14 @@ impl TestMcpServer {
     /// Start a new MCP server instance with a test repository
     fn start_with_repo(repo_path: &Path) -> Result<Self> {
         let temp_dir = TempDir::new()?;
-        let binary_path = if cfg!(debug_assertions) {
-            "target/debug/narsil-mcp"
-        } else {
-            "target/release/narsil-mcp"
-        };
-
-        let mut process = Command::new(binary_path)
+        let mut process = Command::new(env!("CARGO_BIN_EXE_narsil-mcp"))
+            .env("HOME", temp_dir.path())
+            .env("XDG_DATA_HOME", temp_dir.path().join("data"))
+            .env("NARSIL_DATA_HOME", temp_dir.path().join("data"))
+            .arg("--index-path")
+            .arg(temp_dir.path().join("cache"))
             .arg("--repos")
-            .arg(repo_path.to_str().unwrap())
+            .arg(repo_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -69,15 +68,23 @@ impl TestMcpServer {
         Ok(response)
     }
 
-    /// Send a tool call request
+    /// Retry ordinary calls while the server is validating this session's initial index.
     fn call_tool(&self, tool_name: &str, arguments: Value) -> Result<Value> {
-        self.send_request(
-            "tools/call",
-            json!({
-                "name": tool_name,
-                "arguments": arguments
-            }),
-        )
+        let params = json!({"name": tool_name, "arguments": arguments});
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let response = self.send_request("tools/call", params.clone())?;
+            let error = &response["error"];
+            let waiting = error["code"] == -32001
+                && error["message"]
+                    .as_str()
+                    .is_some_and(|m| m.starts_with("EAGAIN:"));
+            if !waiting || Instant::now() >= deadline {
+                return Ok(response);
+            }
+            // list_repos can advertise the repository before normal tool calls are ready.
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// Send raw JSON string and receive response (for testing malformed requests)
@@ -365,7 +372,7 @@ fn test_find_symbols_rust() -> Result<()> {
         }),
     )?;
 
-    assert!(response["error"].is_null());
+    assert!(response["error"].is_null(), "{response}");
     let content = response["result"]["content"][0]["text"]
         .as_str()
         .expect("Expected text content");
@@ -1456,7 +1463,7 @@ fn test_discover_repos() -> Result<()> {
         }),
     )?;
 
-    assert!(response["error"].is_null());
+    assert!(response["error"].is_null(), "{response}");
     let content = response["result"]["content"][0]["text"]
         .as_str()
         .expect("Expected text content");

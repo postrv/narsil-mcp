@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0] - 2026-12-07
+
+### Added
+
+- Compatible local MCP clients share one index owner per working tree. Clients keep separate sessions and tool presets. Enabling watch in either client subscribes the owner to filesystem changes.
+
+### Changed
+
+- Upgrading the persistent index performs a one-time rebuild of older snapshot formats.
+- Persisted refreshes validate source hashes, reuse prepared search data and call graph entries, and publish only changed projects. Edited and deleted files are removed from search results, and filesystem notification overflow triggers reconciliation.
+- Generated RDF is stored per project. [Graph storage and migration](docs/graph-storage.md) covers existing imports.
+
+### Fixed
+
+- The HTTP API binds to loopback, restricts browser origins, and requires a bearer token for tools outside the visualization set.
+- Source security scans cover the published file inventory. Dependency checks query OSV and report unresolved versions or service failures.
+- The npm installer verifies the release archive and executable before reporting success.
+
 ## [1.7.2] - 2026-10-07
 
 ### Fixed
