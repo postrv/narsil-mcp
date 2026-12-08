@@ -1621,33 +1621,65 @@ impl CodeIntelEngine {
         symbol_name: &str,
         context_lines: usize,
     ) -> Result<String> {
+        Ok(self
+            .prepare_symbol_definition(repo, symbol_name, context_lines)?
+            .await)
+    }
+
+    /// Capture the symbol and source before the optional language server request.
+    fn prepare_symbol_definition(
+        &self,
+        repo: &str,
+        symbol_name: &str,
+        context_lines: usize,
+    ) -> Result<impl std::future::Future<Output = String> + '_> {
         let repo_path = self.get_repo_path(repo)?;
         let owner = self.owning_root(&repo_path).context("Unknown project")?;
         let prefix = repo_path.strip_prefix(owner)?;
-        let symbols = self
-            .symbols
-            .get(&self.repo_key(owner))
-            .ok_or_else(|| self.repo_not_found_error(repo))?;
+        let symbol = {
+            let symbols = self
+                .symbols
+                .get(&self.repo_key(owner))
+                .ok_or_else(|| self.repo_not_found_error(repo))?;
 
-        // Find matching symbol
-        let symbol = symbols
-            .iter()
-            .filter(|symbol| Path::new(&symbol.file_path).starts_with(prefix))
-            .find(|s| s.name == symbol_name || s.qualified_name.as_deref() == Some(symbol_name))
-            .ok_or_else(|| {
-                anyhow!(
-                    "Symbol '{}' not found in repository '{}'",
-                    symbol_name,
-                    repo
-                )
-            })?;
+            // Find matching symbol
+            symbols
+                .iter()
+                .filter(|symbol| Path::new(&symbol.file_path).starts_with(prefix))
+                .find(|s| s.name == symbol_name || s.qualified_name.as_deref() == Some(symbol_name))
+                .cloned()
+                .ok_or_else(|| {
+                    anyhow!(
+                        "Symbol '{}' not found in repository '{}'",
+                        symbol_name,
+                        repo
+                    )
+                })?
+        };
 
         let file_path = validate_path(owner, &symbol.file_path)?;
         let content = std::fs::read_to_string(&file_path).context("Failed to read file")?;
 
+        Ok(self.render_symbol_definition(symbol, file_path, content, context_lines))
+    }
+
+    async fn render_symbol_definition(
+        &self,
+        symbol: Symbol,
+        file_path: PathBuf,
+        content: String,
+        context_lines: usize,
+    ) -> String {
         let lines: Vec<&str> = content.lines().collect();
-        let start = symbol.start_line.saturating_sub(context_lines + 1);
-        let end = (symbol.end_line + context_lines).min(lines.len());
+        let start = symbol
+            .start_line
+            .saturating_sub(1)
+            .saturating_sub(context_lines)
+            .min(lines.len());
+        let end = symbol
+            .end_line
+            .saturating_add(context_lines)
+            .min(lines.len());
 
         let mut output = String::new();
         output.push_str(&format!("# {}\n\n", symbol.name));
@@ -1686,7 +1718,7 @@ impl CodeIntelEngine {
 
         output.push_str("```\n");
 
-        Ok(output)
+        output
     }
 
     pub async fn search_code(
@@ -1891,60 +1923,48 @@ impl CodeIntelEngine {
         _include_definition: bool,
         exclude_tests: Option<bool>,
     ) -> Result<String> {
-        use crate::security_rules::is_test_file;
+        let pending = {
+            let _generation = self.read_generations(Some(repo)).await;
+            self.prepare_reference_search(repo, symbol, exclude_tests)?
+        };
+        Ok(pending.await)
+    }
 
+    /// Capture both the text fallback and the LSP position in the same published generation.
+    fn prepare_reference_search<'a>(
+        &'a self,
+        repo: &str,
+        symbol: &'a str,
+        exclude_tests: Option<bool>,
+    ) -> Result<impl std::future::Future<Output = String> + 'a> {
         let repo_path = self.get_repo_path(repo)?;
-        let exclude_tests = exclude_tests.unwrap_or(false); // Default false for symbol search
-
-        // Phase B3: Run text search and LSP search in parallel
-        // Text search is fast (synchronous), LSP can be slow
-        // Use tokio::select! to avoid blocking on LSP timeout
-
-        // Check if LSP is enabled before spawning async work
-        let lsp_enabled = self
-            .lsp_manager
-            .as_ref()
-            .map(|lsp| lsp.is_enabled())
-            .unwrap_or(false);
-
-        // Helper to filter test files from references
-        let filter_tests = |refs: Vec<(String, usize, String)>| -> Vec<(String, usize, String)> {
+        let exclude_tests = exclude_tests.unwrap_or(false);
+        let filter_tests = move |refs: &mut Vec<(String, usize, String)>| {
             if exclude_tests {
-                refs.into_iter()
-                    .filter(|(path, _, _)| !is_test_file(path))
-                    .collect()
-            } else {
-                refs
+                refs.retain(|(path, _, _)| !crate::security_rules::is_test_file(path));
             }
         };
+        let mut text_refs = self.text_search_references(&repo_path, symbol);
+        filter_tests(&mut text_refs);
+        let target = self.lsp_manager.as_ref().and_then(|lsp| {
+            let (file, language, line) = self.reference_position(&repo_path, symbol)?;
+            Some((lsp, file, language, line))
+        });
 
-        if !lsp_enabled {
-            // Fast path: no LSP, just do text search
-            let text_refs = filter_tests(self.text_search_references(&repo_path, symbol));
-            return Ok(self.format_references(&text_refs, false, symbol));
-        }
-
-        // LSP is enabled - race text search against LSP with a grace period
-        // 1. Do text search immediately (it's fast)
-        let text_refs = filter_tests(self.text_search_references(&repo_path, symbol));
-
-        // 2. Try LSP with a short additional timeout (500ms grace period)
-        // This way we don't block the full LSP timeout (1.5s) if text search is ready
-        let lsp_result = tokio::time::timeout(
-            std::time::Duration::from_millis(500),
-            self.lsp_search_references(symbol, &repo_path),
-        )
-        .await;
-
-        // 3. Use LSP results if available and non-empty, otherwise text search
-        if let Ok(Some(lsp_refs)) = lsp_result {
-            let lsp_refs = filter_tests(lsp_refs);
-            if !lsp_refs.is_empty() {
-                return Ok(self.format_references(&lsp_refs, true, symbol));
+        Ok(async move {
+            if let Some((lsp, file, language, line)) = target {
+                let lookup = Self::lsp_search_references(lsp, &repo_path, &file, &language, line);
+                if let Ok(Some(mut refs)) =
+                    tokio::time::timeout(std::time::Duration::from_millis(500), lookup).await
+                {
+                    filter_tests(&mut refs);
+                    if !refs.is_empty() {
+                        return self.format_references(&refs, true, symbol);
+                    }
+                }
             }
-        }
-
-        Ok(self.format_references(&text_refs, false, symbol))
+            self.format_references(&text_refs, false, symbol)
+        })
     }
 
     /// Text-based reference search (fast, synchronous)
@@ -1967,60 +1987,50 @@ impl CodeIntelEngine {
         references
     }
 
-    /// LSP-based reference search (can be slow, async)
-    async fn lsp_search_references(
-        &self,
-        symbol: &str,
-        repo_path: &Path,
-    ) -> Option<Vec<(String, usize, String)>> {
-        let lsp = self.lsp_manager.as_ref()?;
+    fn reference_position(&self, repo_path: &Path, symbol: &str) -> Option<(PathBuf, String, u32)> {
         let owner = self.owning_root(repo_path)?;
         let prefix = repo_path.strip_prefix(owner).ok()?;
-        let symbol_entry = self.symbols.get(&self.repo_key(owner))?;
-
-        for sym in symbol_entry
+        self.symbols
+            .get(&self.repo_key(owner))?
             .iter()
-            .filter(|s| Path::new(&s.file_path).starts_with(prefix))
-        {
-            if sym.name == symbol || sym.qualified_name.as_deref() == Some(symbol) {
-                let file_path = match validate_path(owner, &sym.file_path) {
-                    Ok(p) => p,
-                    Err(_) => continue,
-                };
-                let language = get_language_from_path(&sym.file_path);
+            .filter(|s| {
+                Path::new(&s.file_path).starts_with(prefix)
+                    && (s.name == symbol || s.qualified_name.as_deref() == Some(symbol))
+            })
+            .find_map(|s| {
+                let file = validate_path(owner, &s.file_path).ok()?;
+                Some((
+                    file,
+                    get_language_from_path(&s.file_path),
+                    s.start_line as u32,
+                ))
+            })
+    }
 
-                if let Ok(Some(locations)) = lsp
-                    .find_references(&language, &file_path, sym.start_line as u32, 0, true)
-                    .await
-                {
-                    let mut references = Vec::new();
-                    for loc in locations {
-                        if let Ok(path) = loc.uri.to_file_path() {
-                            if let Ok(content) = std::fs::read_to_string(&path) {
-                                let lines: Vec<&str> = content.lines().collect();
-                                let line_idx = loc.range.start.line as usize;
-                                if line_idx < lines.len() {
-                                    let rel = path
-                                        .strip_prefix(repo_path)
-                                        .unwrap_or(&path)
-                                        .to_string_lossy()
-                                        .to_string();
-                                    references.push((
-                                        rel,
-                                        line_idx + 1,
-                                        lines[line_idx].trim().to_string(),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    return Some(references);
-                }
-                break;
-            }
-        }
-
-        None
+    async fn lsp_search_references(
+        lsp: &LspManager,
+        repo_path: &Path,
+        file: &Path,
+        language: &str,
+        line: u32,
+    ) -> Option<Vec<(String, usize, String)>> {
+        let locations = lsp
+            .find_references(language, file, line, 0, true)
+            .await
+            .ok()??;
+        Some(
+            locations
+                .into_iter()
+                .filter_map(|loc| {
+                    let path = loc.uri.to_file_path().ok()?;
+                    let content = std::fs::read_to_string(&path).ok()?;
+                    let line = loc.range.start.line as usize;
+                    let text = content.lines().nth(line)?.trim().to_owned();
+                    let relative = path.strip_prefix(repo_path).unwrap_or(&path);
+                    Some((relative.to_string_lossy().into_owned(), line + 1, text))
+                })
+                .collect(),
+        )
     }
 
     /// Format references into output string
@@ -2043,11 +2053,7 @@ impl CodeIntelEngine {
                 "- `{}:{}` - `{}`\n",
                 path,
                 line,
-                if content.len() > 80 {
-                    &content[..80]
-                } else {
-                    content
-                }
+                &content[..content.floor_char_boundary(80)]
             ));
         }
 
@@ -2469,39 +2475,50 @@ impl CodeIntelEngine {
         let depth = max_depth.unwrap_or(3).clamp(1, 8);
         let mut output = format!("# Impact of `{}` in {}\n\n", symbol, repo);
 
-        match self.get_symbol_definition(repo, symbol, 8).await {
-            Ok(definition) => {
+        let (definition, references, callers) = {
+            let _generation = self.read_generations(Some(repo)).await;
+            let callers = if self.options.call_graph_enabled {
+                Some(
+                    self.get_callers(repo, symbol, true, depth, Some(false))
+                        .await,
+                )
+            } else {
+                None
+            };
+            (
+                self.prepare_symbol_definition(repo, symbol, 8),
+                self.prepare_reference_search(repo, symbol, Some(false)),
+                callers,
+            )
+        };
+
+        match definition {
+            Ok(pending) => {
                 output.push_str("## Definition\n\n");
-                output.push_str(&definition);
+                output.push_str(&pending.await);
                 output.push('\n');
             }
             Err(err) => output.push_str(&format!("## Definition\n\n{}\n\n", err)),
         }
 
-        match self.find_references(repo, symbol, true, Some(false)).await {
-            Ok(refs) => {
+        match references {
+            Ok(pending) => {
                 output.push_str("## References\n\n");
-                output.push_str(&refs);
+                output.push_str(&pending.await);
                 output.push('\n');
             }
             Err(err) => output.push_str(&format!("## References\n\n{}\n\n", err)),
         }
 
-        if self.options.call_graph_enabled {
-            match self
-                .get_callers(repo, symbol, true, depth, Some(false))
-                .await
-            {
-                Ok(callers) => {
-                    output.push_str("## Callers\n\n");
-                    output.push_str(&callers);
-                }
-                Err(err) => output.push_str(&format!("## Callers\n\n{}\n\n", err)),
+        match callers {
+            Some(Ok(callers)) => {
+                output.push_str("## Callers\n\n");
+                output.push_str(&callers);
             }
-        } else {
-            output.push_str(
+            Some(Err(err)) => output.push_str(&format!("## Callers\n\n{}\n\n", err)),
+            None => output.push_str(
                 "## Callers\n\nCall graph is disabled. Start the server with `--call-graph` for caller impact.\n",
-            );
+            ),
         }
 
         Ok(output)
@@ -6788,21 +6805,28 @@ impl CodeIntelEngine {
         use crate::security_rules::is_test_file;
 
         let exclude_tests = exclude_tests.unwrap_or(true);
-        if exclude_tests && is_test_file(path) {
-            return Ok(format!("# Type Error Analysis: `{}`\n\nSkipped: test file (use exclude_tests=false to include)", path));
-        }
-
         let repo_path = self.get_repo_path(repo)?;
         let full_path = validate_path(&repo_path, path)?;
+        let owner = self.owning_root(&repo_path).context("Unknown project")?;
+        if exclude_tests && is_test_file(&full_path.strip_prefix(owner)?.to_string_lossy()) {
+            return Ok(format!("# Type Error Analysis: `{}`\n\nSkipped: test file (use exclude_tests=false to include)", path));
+        }
 
         if full_path.is_dir() {
             let mut files = Vec::new();
             self.for_each_indexed_file(&repo_path, |relative, content| {
                 let path = repo_path.join(relative);
-                let display = relative.to_string_lossy().replace('\\', "/");
-                if !path.starts_with(&full_path) || (exclude_tests && is_test_file(&display)) {
+                if !path.starts_with(&full_path) {
                     return;
                 }
+                if exclude_tests
+                    && path
+                        .strip_prefix(owner)
+                        .is_ok_and(|file| is_test_file(&file.to_string_lossy()))
+                {
+                    return;
+                }
+                let display = relative.to_string_lossy().replace('\\', "/");
                 let language = detect_language_from_path(&display);
                 if is_type_checkable_language(&language) {
                     files.push((path, display, language, content.to_owned()));
@@ -8585,6 +8609,146 @@ fn get_language_from_path(path: &str) -> String {
 #[cfg(test)]
 mod project_content_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pending_lsp_queries_allow_an_edit_to_publish() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("project");
+        std::fs::create_dir(&root)?;
+        let source = root.join("lib.rs");
+        std::fs::write(&source, "pub fn before() {}")?;
+        let options = EngineOptions {
+            lsp_config: LspConfig {
+                enabled: true,
+                enabled_languages: HashMap::from([("rust".to_owned(), true)]),
+                server_paths: HashMap::from([(
+                    "rust".to_owned(),
+                    fixture.path().join("missing-server"),
+                )]),
+                ..LspConfig::default()
+            },
+            ..EngineOptions::default()
+        };
+        let engine =
+            CodeIntelEngine::with_options(fixture.path().join("cache"), vec![root], options)
+                .await?;
+        engine.complete_initialization().await?;
+        let paused = engine
+            .lsp_manager
+            .as_ref()
+            .context("missing LSP manager")?
+            .pause_requests()
+            .await;
+        let registry = crate::tool_handlers::ToolRegistry::new();
+        let args =
+            serde_json::json!({"repo": "project", "symbol": "before", "path": "lib.rs", "line": 1});
+        let tools = [
+            "get_symbol_definition",
+            "find_references",
+            "impact_of",
+            "get_hover_info",
+            "get_type_info",
+            "go_to_definition",
+        ];
+        let mut pending = Vec::new();
+        for tool in tools {
+            let mut query = Box::pin(registry.dispatch(tool, &engine, args.clone()));
+            tokio::select! {
+                biased;
+                result = &mut query => panic!("{tool} did not wait for LSP: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            pending.push(query);
+        }
+        // The nonblocking probe also prevents a regression from deadlocking this runtime.
+        assert!(
+            engine.symbols.try_get_mut("project").is_present(),
+            "LSP held the symbol shard"
+        );
+        std::fs::write(&source, "pub fn after() {}")?;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            engine.reindex(Some("project")),
+        )
+        .await??;
+        let symbols = engine
+            .find_symbols("project", None, None, None, None)
+            .await?;
+        assert!(
+            symbols.contains("after") && !symbols.contains("before"),
+            "{symbols}"
+        );
+        drop(paused);
+        for (tool, query) in tools.into_iter().zip(pending) {
+            let result = query.await?;
+            let expected = match tool {
+                "get_type_info" => "No type information available",
+                "get_hover_info" | "go_to_definition" => "after",
+                _ => "pub fn before()",
+            };
+            assert!(result.contains(expected), "{tool}: {result}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn definition_handles_source_shortened_before_refresh_and_large_context() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("project");
+        std::fs::create_dir(&root)?;
+        let source = root.join("lib.rs");
+        std::fs::write(&source, "\n\n\nfn before() {}")?;
+        let engine = CodeIntelEngine::new(fixture.path().join("cache"), vec![root]).await?;
+        engine.complete_initialization().await?;
+        let definition = engine
+            .get_symbol_definition("project", "before", usize::MAX)
+            .await?;
+        assert!(definition.contains("fn before()"), "{definition}");
+        std::fs::write(source, "")?;
+        let shortened = engine.get_symbol_definition("project", "before", 0).await?;
+        assert!(!shortened.contains("fn before()"), "{shortened}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reference_previews_preserve_utf8_boundaries() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("project");
+        std::fs::create_dir(&root)?;
+        let line = format!("// {}éapple", "a".repeat(76));
+        std::fs::write(root.join("lib.rs"), line)?;
+        let engine = CodeIntelEngine::new(fixture.path().join("cache"), vec![root]).await?;
+        engine.complete_initialization().await?;
+        let refs = engine
+            .find_references("project", "apple", false, None)
+            .await?;
+        assert!(refs.contains(&format!("{}`", "a".repeat(76))), "{refs}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn type_error_filter_uses_project_relative_test_paths() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let project = fixture.path().join("project");
+        let tests = project.join("tests");
+        std::fs::create_dir_all(tests.join("nested"))?;
+        std::fs::write(
+            tests.join("nested/example.py"),
+            "def example():\n    return 1\n",
+        )?;
+        let engine = CodeIntelEngine::new(fixture.path().join("cache"), vec![project]).await?;
+        engine.complete_initialization().await?;
+        let scope = tests.to_str().context("fixture path")?;
+        let skipped = engine
+            .check_type_errors(scope, "nested/example.py", None)
+            .await?;
+        assert!(skipped.contains("Skipped: test file"), "{skipped}");
+        let skipped = engine.check_type_errors(scope, ".", None).await?;
+        assert!(skipped.contains("**Files analyzed**: 0"), "{skipped}");
+        let included = engine.check_type_errors(scope, ".", Some(false)).await?;
+        assert!(included.contains("**Files analyzed**: 1"), "{included}");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn security_subdirectory_reads_its_owners_coverage() -> Result<()> {

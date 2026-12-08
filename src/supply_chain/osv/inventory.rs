@@ -98,10 +98,11 @@ pub(super) fn inventory_from_manifests(
     });
     let mut locked_npm = HashSet::new();
     let mut locked_locals: HashMap<&Path, HashSet<(String, String)>> = HashMap::new();
-    let members = workspaces::members(&manifests, limits.max_file_size).unwrap_or_else(|error| {
-        gaps.push(error.to_string());
-        HashMap::new()
-    });
+    let members = workspaces::members(root, &manifests, limits.max_file_size, &mut gaps)
+        .unwrap_or_else(|error| {
+            gaps.push(error.to_string());
+            HashMap::new()
+        });
     for path in paths {
         let label = path.strip_prefix(root)?.display();
         let name = path

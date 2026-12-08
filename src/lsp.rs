@@ -108,6 +108,11 @@ impl LspManager {
         self.config.enabled
     }
 
+    #[cfg(test)]
+    pub(crate) async fn pause_requests(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.lifecycle.write().await
+    }
+
     /// Check if LSP is enabled for a language
     pub fn is_enabled_for_language(&self, language: &str) -> bool {
         if !self.config.enabled {

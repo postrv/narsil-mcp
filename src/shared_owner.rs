@@ -97,6 +97,12 @@ struct Endpoint {
     secret: Uuid,
 }
 
+enum ProjectOwner {
+    Vacant,
+    Starting,
+    Active(Endpoint),
+}
+
 pub(super) struct Registry {
     dir: PathBuf,
     // Canonical paths need not be valid UTF-8.
@@ -125,37 +131,60 @@ impl Registry {
         self.dir.join(key).with_extension(ext)
     }
 
+    fn lock_transition(&self, key: &str) -> Result<File> {
+        // Claiming the lifetime lease and clearing a crashed owner's address
+        // must appear atomic to other processes, including direct owner starts.
+        let transition = open_lock(&self.file(key, "state"))?;
+        transition.lock()?;
+        Ok(transition)
+    }
+
+    // Caller holds the transition lock until it has kept or dropped this lease.
+    fn try_project_lease(&self, key: &str) -> Result<Option<File>> {
+        let lease = open_lock(&self.file(key, "lock"))?;
+        match lease.try_lock() {
+            Ok(()) => {
+                match std::fs::remove_file(self.file(key, "json")) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error).context("Clearing stale project owner"),
+                }
+                Ok(Some(lease))
+            }
+            Err(TryLockError::Error(error)) => Err(error.into()),
+            Err(TryLockError::WouldBlock) => Ok(None),
+        }
+    }
+
+    fn inspect_project(&self, key: &str) -> Result<ProjectOwner> {
+        let _transition = self.lock_transition(key)?;
+        if self.try_project_lease(key)?.is_some() {
+            return Ok(ProjectOwner::Vacant);
+        }
+        match std::fs::read(self.file(key, "json")) {
+            Ok(bytes) => Ok(ProjectOwner::Active(serde_json::from_slice(&bytes)?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(ProjectOwner::Starting)
+            }
+            Err(error) => Err(error).context("Reading live project owner"),
+        }
+    }
+
     async fn find_owner(&self) -> Result<Option<Endpoint>> {
         for (key, _) in &self.projects {
-            let lock = open_lock(&self.file(key, "lock"))?;
             let deadline = tokio::time::Instant::now() + BOOT_TIMEOUT;
             loop {
-                match lock.try_lock() {
-                    Ok(()) => {
-                        // No owner holds this lease. Remove the previous address
-                        // before a replacement can acquire the lock and publish.
-                        match std::fs::remove_file(self.file(key, "json")) {
-                            Ok(()) => {}
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(error) => {
-                                return Err(error).context("Clearing stale project owner")
-                            }
-                        }
-                        break;
+                match self.inspect_project(key)? {
+                    ProjectOwner::Vacant => break,
+                    ProjectOwner::Active(endpoint) => return Ok(Some(endpoint)),
+                    ProjectOwner::Starting => {
+                        // Normal shutdown also removes the address before unlocking.
+                        ensure!(
+                            tokio::time::Instant::now() < deadline,
+                            "Timed out waiting for the project owner descriptor"
+                        );
+                        sleep(Duration::from_millis(25)).await;
                     }
-                    Err(TryLockError::Error(error)) => return Err(error.into()),
-                    Err(TryLockError::WouldBlock) => match std::fs::read(self.file(key, "json")) {
-                        Ok(bytes) => return Ok(Some(serde_json::from_slice(&bytes)?)),
-                        // A killed launcher can leave its child finishing startup;
-                        // normal shutdown also removes the address before unlocking.
-                        Err(error)
-                            if error.kind() == std::io::ErrorKind::NotFound
-                                && tokio::time::Instant::now() < deadline =>
-                        {
-                            sleep(Duration::from_millis(25)).await;
-                        }
-                        Err(error) => return Err(error).context("Reading live project owner"),
-                    },
                 }
             }
         }
@@ -289,11 +318,11 @@ impl Registry {
     pub(super) async fn claim(&self, settings: &str) -> Result<Lease> {
         let mut locks = Vec::new();
         for (key, root) in &self.projects {
-            let file = open_lock(&self.file(key, "lock"))?;
-            file.try_lock().with_context(|| {
+            let _transition = self.lock_transition(key)?;
+            let lease = self.try_project_lease(key)?.with_context(|| {
                 format!("Project already has an index owner: {}", root.display())
             })?;
-            locks.push(file);
+            locks.push(lease);
         }
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let endpoint = Endpoint {
@@ -742,6 +771,30 @@ mod tests {
         assert_eq!(directories[dir.path()].as_os_str(), canonical.as_os_str());
         let stored: PathBuf = serde_json::from_slice(&std::fs::read(route)?)?;
         assert_eq!(stored.as_os_str(), canonical.as_os_str());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_direct_claim_clears_only_the_stale_endpoint() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let first = ("first".to_owned(), dir.path().join("first"));
+        let second = ("second".to_owned(), dir.path().join("second"));
+        let active = Registry {
+            dir: dir.path().into(),
+            projects: vec![second.clone()],
+        };
+        let lease = active.claim("live").await?;
+        let group = Registry {
+            dir: dir.path().into(),
+            projects: vec![first, second],
+        };
+        let stale = group.file("first", "json");
+        std::fs::write(&stale, "abandoned descriptor")?;
+
+        assert!(group.claim("replacement").await.is_err());
+        assert!(!stale.exists());
+        let registered = active.find_owner().await?.context("Missing live owner")?;
+        assert_eq!(registered.secret, lease.endpoint.secret);
         Ok(())
     }
 }

@@ -144,7 +144,7 @@ cargo build --release --features frontend
 
 ### CORS Errors
 
-The HTTP server includes CORS headers for local development. If you're accessing from a different origin, ensure the frontend is connecting to the correct API URL.
+For Vite development, start the API server with `--http --http-dev-origin` and open `http://localhost:5173` or `http://127.0.0.1:5173`. If Vite chose another port, free port 5173 and restart it. For the embedded frontend, open the API server directly at `http://localhost:3000` or its configured `--http-port`.
 
 ### Graph Not Loading
 

@@ -201,11 +201,24 @@ impl ToolRegistry {
         args: Value,
     ) -> Result<String> {
         // Keep each query and its cache writes in one published generation.
+        // LSP symbol queries capture their local inputs before waiting on the server.
         // Reindex enters the writer path itself.
         let _generation = match name {
-            "reindex" | "get_metrics" | "discover_repos" | "validate_repo" | "add_remote_repo"
-            | "list_remote_files" | "get_remote_file" | "check_dependencies"
-            | "find_upgrade_path" => Vec::new(),
+            "reindex"
+            | "get_metrics"
+            | "discover_repos"
+            | "validate_repo"
+            | "add_remote_repo"
+            | "list_remote_files"
+            | "get_remote_file"
+            | "check_dependencies"
+            | "find_upgrade_path"
+            | "get_symbol_definition"
+            | "find_references"
+            | "impact_of"
+            | "get_hover_info"
+            | "get_type_info"
+            | "go_to_definition" => Vec::new(),
             _ => engine.read_generations(args.get_str("repo")).await,
         };
         self.handlers

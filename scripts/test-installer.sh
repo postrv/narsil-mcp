@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise release discovery without downloading or installing anything.
+# Exercise release discovery and installation with local fixtures.
 set -eu
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -54,7 +54,8 @@ check_version failed-request "$release_url/v1.7.1" '' 22
 (
     work=$(mktemp -d)
     trap 'rm -rf -- "$work"' EXIT
-    INSTALL_DIR="$work/bin"
+    # A Windows LOCALAPPDATA path can contain backslashes and spaces.
+    INSTALL_DIR="$work/"'Local\Application Data/bin'
     mkdir -p "$work/release" "$INSTALL_DIR"
     version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$script_dir/../Cargo.toml" | head -n 1)
     binary="$work/release/narsil-mcp"
@@ -70,21 +71,35 @@ check_version failed-request "$release_url/v1.7.1" '' 22
         local url="$2" output="$4"
         cp "$work/release/${url##*/}" "$output"
     }
-    printf 'previous command' > "$INSTALL_DIR/narsil-mcp"
-    printf '%064d  %s\n' 0 "$archive" > "$work/release/$archive.sha256"
-    if install_binary linux-x86_64 "v$version" >/dev/null 2>&1; then
-        echo 'Corrupt archive was accepted' >&2
-        exit 1
+    if command -v sha256sum >/dev/null; then
+        digest=$(sha256sum < "$work/release/$archive")
+    else
+        digest=$(shasum -a 256 < "$work/release/$archive")
     fi
-    test "$(cat "$INSTALL_DIR/narsil-mcp")" = 'previous command'
-    digest=$(shasum -a 256 "$work/release/$archive" | cut -d ' ' -f 1 | tr '[:lower:]' '[:upper:]')
-    # Accept a digest-only sidecar with CRLF, or with no trailing newline.
-    printf '%s\r\n' "$digest" > "$work/release/$archive.sha256"
-    install_binary linux-x86_64 "v$version" >/dev/null
-    printf '%s' "$digest" > "$work/release/$archive.sha256"
-    install_binary linux-x86_64 "v$version" >/dev/null
-    test "$("$INSTALL_DIR/narsil-mcp" --version)" = "narsil-mcp $version"
-    printf 'PASS verified archive and preserved previous command on failure\n'
+    digest=$(printf '%s' "${digest%% *}" | tr '[:lower:]' '[:upper:]')
+    for hasher in sha256sum shasum; do
+        command -v "$hasher" >/dev/null || continue
+        # Give the installer exactly one hash utility, as on a minimal system.
+        bin="$work/$hasher-bin"
+        mkdir "$bin"
+        for utility in chmod cp gzip mkdir mktemp mv rm tar tr "$hasher"; do
+            ln -s "$(command -v "$utility")" "$bin/$utility"
+        done
+        printf 'previous command' > "$INSTALL_DIR/narsil-mcp"
+        printf '%064d  %s\n' 0 "$archive" > "$work/release/$archive.sha256"
+        if PATH="$bin" install_binary linux-x86_64 "v$version" >/dev/null 2>&1; then
+            echo 'Corrupt archive was accepted' >&2
+            exit 1
+        fi
+        test "$(cat "$INSTALL_DIR/narsil-mcp")" = 'previous command'
+        # Accept a digest-only sidecar with CRLF, or with no trailing newline.
+        printf '%s\r\n' "$digest" > "$work/release/$archive.sha256"
+        PATH="$bin" install_binary linux-x86_64 "v$version" >/dev/null
+        printf '%s' "$digest" > "$work/release/$archive.sha256"
+        PATH="$bin" install_binary linux-x86_64 "v$version" >/dev/null
+        test "$("$INSTALL_DIR/narsil-mcp" --version)" = "narsil-mcp $version"
+        printf 'PASS verified archive with %s and preserved previous command on failure\n' "$hasher"
+    done
 )
 
 (
@@ -103,16 +118,20 @@ check_version failed-request "$release_url/v1.7.1" '' 22
         done
         test -n "$root" || return 1
         mkdir -p "$root/bin"
-        printf '#!/bin/sh\necho "narsil-mcp %s"\n' "${fixture_version:-1.8.0}" > "$root/bin/$BINARY_NAME"
+        printf '#!/bin/sh\nprintf "narsil-mcp %s\\r\\n"\n' "${fixture_version:-1.8.0}" > "$root/bin/$BINARY_NAME"
         chmod +x "$root/bin/$BINARY_NAME"
     }
-    install_binary linux-x86_64 v1.8.0 >/dev/null
+    output=$(install_binary linux-x86_64 v1.8.0)
+    if [[ $output == *$'\r'* ]]; then
+        echo 'Source install output contains a carriage return' >&2
+        exit 1
+    fi
     grep -Fxq '=1.8.0' "$work/cargo.args"
     grep -Fxq -- '--locked' "$work/cargo.args"
     if grep -Fxq -- '--git' "$work/cargo.args"; then exit 1; fi
-    test "$("$INSTALL_DIR/$BINARY_NAME" --version)" = 'narsil-mcp 1.8.0'
+    test "$("$INSTALL_DIR/$BINARY_NAME" --version)" = $'narsil-mcp 1.8.0\r'
     fixture_version=0.0.1
     if install_binary linux-x86_64 v1.8.0 >/dev/null 2>&1; then exit 1; fi
-    test "$("$INSTALL_DIR/$BINARY_NAME" --version)" = 'narsil-mcp 1.8.0'
+    test "$("$INSTALL_DIR/$BINARY_NAME" --version)" = $'narsil-mcp 1.8.0\r'
     printf 'PASS source fallback installs the exact release at the configured path\n'
 )

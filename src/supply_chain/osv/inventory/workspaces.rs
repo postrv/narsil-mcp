@@ -2,7 +2,7 @@
 //! outside the manifest inventory.
 
 use super::read_manifest;
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use glob::{MatchOptions, Pattern};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -55,16 +55,19 @@ fn resolve(dir: &Path, reference: &str) -> Option<PathBuf> {
 }
 
 fn patterns(workspace: &Value, key: &str) -> Result<Vec<Pattern>> {
-    workspace
-        .get(key)
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(|s| {
-            Ok(Pattern::new(
-                s.trim_start_matches("./").trim_end_matches('/'),
-            )?)
+    let Some(value) = workspace.get(key) else {
+        return Ok(Vec::new());
+    };
+    value
+        .as_array()
+        .with_context(|| format!("workspace.{key} must be an array"))?
+        .iter()
+        .map(|value| {
+            let pattern = value
+                .as_str()
+                .with_context(|| format!("workspace.{key} must contain strings"))?;
+            Pattern::new(pattern.trim_start_matches("./").trim_end_matches('/'))
+                .with_context(|| format!("invalid workspace.{key} glob"))
         })
         .collect()
 }
@@ -152,8 +155,10 @@ impl Project {
 }
 
 pub(super) fn members(
+    root: &Path,
     manifests: &BTreeSet<PathBuf>,
     max_size: u64,
+    gaps: &mut Vec<String>,
 ) -> Result<HashMap<PathBuf, Member>> {
     let mut covered = HashMap::new();
     if !manifests.iter().any(|path| path.ends_with("Cargo.lock"))
@@ -164,6 +169,7 @@ pub(super) fn members(
         return Ok(covered);
     }
     let mut projects = HashMap::new();
+    let mut workspace_roots = HashSet::new();
     let mut remaining = 16 * 1024 * 1024;
     for path in manifests.iter().filter(|p| p.ends_with("Cargo.toml")) {
         let Some(dir) = path.parent() else { continue };
@@ -178,7 +184,16 @@ pub(super) fn members(
         let Ok(manifest) = toml::from_str::<Value>(&contents) else {
             continue;
         };
-        projects.insert(dir, Project::from_manifest(dir, &manifest)?);
+        // A malformed workspace still separates its children from any enclosing workspace.
+        if manifest.get("workspace").is_some() {
+            workspace_roots.insert(dir);
+        }
+        match Project::from_manifest(dir, &manifest) {
+            Ok(project) => {
+                projects.insert(dir, project);
+            }
+            Err(error) => gaps.push(format!("{}: {error:#}", path.strip_prefix(root)?.display())),
+        }
     }
     let options = MatchOptions {
         require_literal_separator: true,
@@ -187,10 +202,10 @@ pub(super) fn members(
     let mut owner = HashMap::new();
     let mut pending = Vec::new();
     for (&dir, project) in &projects {
-        let root = project.owner.as_deref().or_else(|| {
-            dir.ancestors()
-                .find(|p| projects.get(p).is_some_and(|m| m.workspace.is_some()))
-        });
+        let root = project
+            .owner
+            .as_deref()
+            .or_else(|| dir.ancestors().find(|p| workspace_roots.contains(p)));
         let Some(root) = root else { continue };
         let Some(workspace) = projects.get(root).and_then(|p| p.workspace.as_ref()) else {
             continue;

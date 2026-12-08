@@ -560,6 +560,68 @@ mod tests {
     }
 
     #[test]
+    fn malformed_workspace_globs_preserve_sibling_coverage_and_workspace_boundaries() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let root = crate::persist::canonicalize_repository(dir.path())?;
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers=['app','bad-*/child']",
+        )?;
+        let lock = "[[package]]\nname='app'\nversion='1.0.0'";
+        std::fs::write(root.join("Cargo.lock"), lock)?;
+        let fixtures = [
+            ("bad-members", "members", "['[']"),
+            ("bad-exclude", "exclude", "['[']"),
+            ("bad-array", "exclude", "'child'"),
+            ("bad-element", "members", "[5]"),
+        ];
+        for (fixture, key, value) in fixtures {
+            let path = root.join(fixture);
+            std::fs::create_dir_all(path.join("child"))?;
+            std::fs::write(
+                path.join("Cargo.toml"),
+                format!("[workspace]\n{key}={value}"),
+            )?;
+            std::fs::write(path.join("Cargo.lock"), lock)?;
+            std::fs::write(path.join("child/Cargo.toml"),
+                format!("[package]\nname='app'\nversion='1.0.0'\n[dependencies]\n{fixture}-dep='=0.1.0'"))?;
+        }
+        std::fs::create_dir(root.join("app"))?;
+        std::fs::write(
+            root.join("app/Cargo.toml"),
+            "[package]\nname='app'\nversion='1.0.0'",
+        )?;
+        let inventory = project_inventory(&root, crate::ignore::IndexLimits::default())?;
+        let gaps: Vec<_> = inventory
+            .gaps
+            .iter()
+            .map(|g| g.replace('\\', "/"))
+            .collect();
+        assert!(
+            !gaps.iter().any(|g| g.starts_with("app/Cargo.toml:")),
+            "{gaps:?}"
+        );
+        for (fixture, key, _) in fixtures {
+            assert!(
+                gaps.iter()
+                    .any(|g| g.starts_with(&format!("{fixture}/Cargo.toml:")) && g.contains(key)),
+                "{gaps:?}"
+            );
+            assert!(
+                gaps.iter()
+                    .any(|g| g.starts_with(&format!("{fixture}/child/Cargo.toml:"))),
+                "{gaps:?}"
+            );
+            assert!(inventory
+                .deps
+                .iter()
+                .any(|d| d.name == format!("{fixture}-dep")));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn workspace_lock_covers_inherited_and_transitive_path_members() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = crate::persist::canonicalize_repository(dir.path())?;

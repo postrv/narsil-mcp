@@ -99,9 +99,9 @@ install_binary() (
     IFS=$' \t\r' read -r expected _ < "$tmpdir/checksum" || [ -n "$expected" ] || return 1
     expected=$(printf '%s' "$expected" | tr 'A-F' 'a-f')
     if command -v sha256sum >/dev/null; then
-        actual=$(sha256sum "$tmpdir/archive") || return 1
+        actual=$(sha256sum < "$tmpdir/archive") || return 1
     else
-        actual=$(shasum -a 256 "$tmpdir/archive") || return 1
+        actual=$(shasum -a 256 < "$tmpdir/archive") || return 1
     fi
     if [[ ! $expected =~ ^[a-fA-F0-9]{64}$ || ${actual%% *} != "$expected" ]]; then
         echo 'Release archive checksum mismatch' >&2
@@ -115,7 +115,8 @@ install_binary() (
     fi
     chmod +x "$tmpdir/$BINARY_NAME" || return 1
     reported=$("$tmpdir/$BINARY_NAME" --version) || return 1
-    if [ "${reported%$'\r'}" != "narsil-mcp ${version#v}" ]; then
+    reported=${reported%$'\r'}
+    if [ "$reported" != "narsil-mcp ${version#v}" ]; then
         echo "Unexpected executable version: $reported" >&2
         return 1
     fi
@@ -175,7 +176,8 @@ install_from_source() (
     cargo "${cargo_args[@]}" || return 1
     candidate="$staging/bin/$BINARY_NAME"
     reported=$("$candidate" --version) || return 1
-    if [ -n "$version" ] && [ "${reported%$'\r'}" != "narsil-mcp ${version#v}" ]; then
+    reported=${reported%$'\r'}
+    if [ -n "$version" ] && [ "$reported" != "narsil-mcp ${version#v}" ]; then
         echo "Unexpected executable version: $reported" >&2
         return 1
     fi

@@ -124,6 +124,11 @@ jobs:
         shell: pwsh
         run: ./scripts/test-installer.ps1 -Binary ./target/debug/narsil-mcp.exe
 
+      - name: Exercise the Git Bash installer with the tested executable
+        if: runner.os == 'Windows'
+        shell: bash
+        run: bash scripts/test-git-bash-installer.sh ./target/debug/narsil-mcp.exe
+
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
