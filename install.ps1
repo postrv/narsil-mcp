@@ -33,6 +33,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
 
 # Configuration
 $Repo = "postrv/narsil-mcp"
@@ -91,13 +92,52 @@ function Get-LatestVersion {
 }
 
 # Cargo bin directory for source installs
-$CargoBinDir = "$env:USERPROFILE\.cargo\bin"
+$cargoRoot = if ($env:CARGO_INSTALL_ROOT) {
+    $env:CARGO_INSTALL_ROOT
+} elseif ($env:CARGO_HOME) {
+    $env:CARGO_HOME
+} else {
+    Join-Path $env:USERPROFILE '.cargo'
+}
+$CargoBinDir = Join-Path $cargoRoot 'bin'
 
 # Check if already installed (checks both binary install dir and cargo bin)
 function Test-Installed {
     $binaryPath = Join-Path $InstallDir $BinaryName
     $cargoBinaryPath = Join-Path $CargoBinDir $BinaryName
     return (Test-Path $binaryPath) -or (Test-Path $cargoBinaryPath)
+}
+
+# Verify the staged executable before replacing a previous installation on the same volume.
+function Install-VerifiedExecutable {
+    param([string]$Candidate, [string]$BinaryPath, [string]$VersionNumber)
+    $process = New-Object System.Diagnostics.Process
+    try {
+        $process.StartInfo.FileName = $candidate
+        $process.StartInfo.Arguments = '--version'
+        $process.StartInfo.UseShellExecute = $false
+        $process.StartInfo.RedirectStandardOutput = $true
+        $process.StartInfo.CreateNoWindow = $true
+        [void]$process.Start()
+        $output = $process.StandardOutput.ReadToEndAsync()
+        if (-not $process.WaitForExit(10000)) {
+            $process.Kill()
+            $process.WaitForExit()
+            throw 'Release executable did not return a version within 10 seconds'
+        }
+        if ($process.ExitCode -ne 0 -or $output.Result.Trim() -cne "narsil-mcp $versionNumber") {
+            throw "Release executable did not report narsil-mcp $versionNumber"
+        }
+    } finally {
+        $process.Dispose()
+    }
+
+    # Staging beside the destination keeps both moves on the same filesystem.
+    if ([IO.File]::Exists($binaryPath)) {
+        [IO.File]::Replace($candidate, $binaryPath, (Join-Path ([IO.Path]::GetDirectoryName($candidate)) 'previous.exe'))
+    } else {
+        [IO.File]::Move($candidate, $binaryPath)
+    }
 }
 
 # Download and install binary
@@ -111,47 +151,46 @@ function Install-Binary {
     $versionNumber = $Version.TrimStart('v')
     $artifactName = "narsil-mcp-v$versionNumber-windows-$Architecture.zip"
     $downloadUrl = "https://github.com/$Repo/releases/download/$Version/$artifactName"
-    $tempZip = Join-Path $env:TEMP $artifactName
-    $tempExtractDir = Join-Path $env:TEMP "narsil-mcp-extract"
-
-    Write-Info "Downloading narsil-mcp $Version for Windows $Architecture..."
-    Write-Info "URL: $downloadUrl"
+    $binaryPath = Join-Path $InstallDir $BinaryName
+    $staging = Join-Path $InstallDir (".install-" + [guid]::NewGuid())
+    [void][IO.Directory]::CreateDirectory($staging)
 
     try {
-        # Download with progress
         $ProgressPreference = 'SilentlyContinue'
-        Invoke-WebRequest -Uri $downloadUrl -OutFile $tempZip -ErrorAction Stop
-        $ProgressPreference = 'Continue'
+        $archivePath = Join-Path $staging 'release.zip'
+        $checksumPath = Join-Path $staging 'release.sha256'
+        Write-Info "Downloading narsil-mcp $Version for Windows $Architecture..."
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri $downloadUrl -OutFile $archivePath -ErrorAction Stop
+        } catch {
+            Write-Warning "Pre-built binary not available: $_"
+            return $false
+        }
+
+        Invoke-WebRequest -UseBasicParsing -Uri "$downloadUrl.sha256" -OutFile $checksumPath -ErrorAction Stop
+        $expected = ((Get-Content -LiteralPath $checksumPath -Raw).Trim() -split '\s+')[0]
+        $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $archivePath).Hash
+        if ($expected -notmatch '^[0-9a-fA-F]{64}$' -or $actual -ine $expected) {
+            throw 'Release archive checksum mismatch'
+        }
+
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $archive = [IO.Compression.ZipFile]::OpenRead($archivePath)
+        $candidate = Join-Path $staging $BinaryName
+        try {
+            $entry = $archive.GetEntry($BinaryName)
+            if ($null -eq $entry) { throw "Release archive does not contain $BinaryName" }
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $candidate)
+        } finally {
+            $archive.Dispose()
+        }
+
+        Install-VerifiedExecutable -Candidate $candidate -BinaryPath $binaryPath -VersionNumber $versionNumber
+        Write-Success "Installed narsil-mcp to $binaryPath"
+        return $true
+    } finally {
+        if ([IO.Directory]::Exists($staging)) { [IO.Directory]::Delete($staging, $true) }
     }
-    catch {
-        Write-Warning "Pre-built binary not available"
-        Write-Info "Error: $_"
-        return $false
-    }
-
-    # Create install directory
-    if (-not (Test-Path $InstallDir)) {
-        New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-    }
-
-    # Extract zip file
-    Write-Info "Extracting archive..."
-    if (Test-Path $tempExtractDir) {
-        Remove-Item -Path $tempExtractDir -Recurse -Force
-    }
-    Expand-Archive -Path $tempZip -DestinationPath $tempExtractDir -Force
-
-    # Install binary
-    $extractedBinary = Join-Path $tempExtractDir $BinaryName
-    $binaryPath = Join-Path $InstallDir $BinaryName
-    Move-Item -Path $extractedBinary -Destination $binaryPath -Force
-
-    # Cleanup
-    Remove-Item -Path $tempZip -Force -ErrorAction SilentlyContinue
-    Remove-Item -Path $tempExtractDir -Recurse -Force -ErrorAction SilentlyContinue
-
-    Write-Success "Installed narsil-mcp to $binaryPath"
-    return $true
 }
 
 # Check for Visual Studio Build Tools
@@ -177,6 +216,7 @@ function Test-MSVCInstalled {
 
 # Install from source
 function Install-FromSource {
+    param([string]$Version)
     Write-Info "Installing from source..."
 
     # Check for cargo
@@ -221,7 +261,24 @@ function Install-FromSource {
 
     # Run cargo install and capture exit code
     # Note: PowerShell's try/catch doesn't catch non-zero exit codes from external programs
-    cargo install --git "https://github.com/$Repo" --locked --force
+    if ($Version) {
+        # A missing release asset must still install the selected release in the same directory.
+        $versionNumber = $Version.TrimStart('v')
+        $staging = Join-Path $InstallDir (".build-" + [guid]::NewGuid())
+        [void][IO.Directory]::CreateDirectory($staging)
+        try {
+            cargo install narsil-mcp --locked --version "=$versionNumber" --root $staging | Out-Host
+            if ($LASTEXITCODE -ne 0) { return $false }
+            $candidate = Join-Path (Join-Path $staging 'bin') $BinaryName
+            Install-VerifiedExecutable -Candidate $candidate -BinaryPath (Join-Path $InstallDir $BinaryName) -VersionNumber $versionNumber
+            Write-Success "Installed narsil-mcp $Version to $InstallDir"
+            return $true
+        } finally {
+            if ([IO.Directory]::Exists($staging)) { [IO.Directory]::Delete($staging, $true) }
+        }
+    }
+
+    cargo install narsil-mcp --locked --force --root ([IO.Path]::GetDirectoryName($CargoBinDir)) | Out-Host
 
     if ($LASTEXITCODE -ne 0) {
         Write-Error "Cargo build failed with exit code $LASTEXITCODE"
@@ -362,8 +419,8 @@ function Main {
 
         if (-not $success) {
             Write-Warning "Falling back to source build..."
-            $success = Install-FromSource
-            $installedFromSource = $success
+            $success = Install-FromSource -Version $version
+            $installedFromSource = $success -and -not $version
         }
     }
 

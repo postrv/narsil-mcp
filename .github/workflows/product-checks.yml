@@ -1,0 +1,72 @@
+name: Product qualification
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  minimum-rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.91.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Check the library without optional features
+        run: cargo check --locked --no-default-features
+      - run: cargo check --locked --features native,neural,graph --lib --bin narsil-mcp
+
+  embedded-product:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build and qualify the frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm audit --omit=dev
+          npm run lint
+          npm test
+          npm run build
+      - name: Report advisories in frontend development tools
+        working-directory: frontend
+        continue-on-error: true
+        run: npm audit
+      - name: Install the crate with its embedded assets
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          git diff --exit-code HEAD
+          test -z "$(git ls-files --others --exclude-standard)"
+          fixtures=$(mktemp -d tests/package-check.XXXXXXXX)
+          trap 'rm -rf -- "$fixtures"' EXIT
+          touch "$fixtures"/{.DS_Store,backup.bak,backup.orig,.swap.swp,.swap.swo,backup~,._sidecar}
+          package=$(cargo metadata --locked --no-deps --format-version=1 | jq -er '.packages[] | select(.name == "narsil-mcp") | "\(.name)-\(.version)"')
+          archive="$CARGO_TARGET_DIR/package/$package.crate"
+          # Cargo treats the generated and gitignored web bundle as dirty.
+          cargo package --locked --no-verify --allow-dirty
+          tar -tzf "$archive" > "$RUNNER_TEMP/crate-files"
+          if grep -Fq "/$fixtures/" "$RUNNER_TEMP/crate-files"; then
+            echo 'The crate includes local editor files.' >&2
+            exit 1
+          fi
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          cargo install --locked --path "$RUNNER_TEMP/$package" --features frontend --root "$RUNNER_TEMP/installed"
+          python3 scripts/test-embedded-ui.py "$RUNNER_TEMP/installed/bin/narsil-mcp"
+      - name: Exercise the Bash installer with the candidate executable
+        run: NARSIL_INSTALLER_TEST_BINARY="$RUNNER_TEMP/installed/bin/narsil-mcp" bash scripts/test-installer.sh
+      - name: Install the real package on npm 12
+        run: npx --yes --package=npm@12 -- npm --prefix npm run test:installed -- --expect-npm-major 12 --binary "$RUNNER_TEMP/installed/bin/narsil-mcp"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install the real package on npm 10
+        run: npx --yes --package=npm@10 -- npm --prefix npm run test:installed -- --expect-npm-major 10 --binary "$RUNNER_TEMP/installed/bin/narsil-mcp"

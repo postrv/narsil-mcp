@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0] - 2026-12-08
+
+### Added
+
+- Compatible local MCP clients share one index owner per working tree. Clients keep separate sessions and tool presets. Enabling watch in either client subscribes the owner to filesystem changes.
+
+### Changed
+
+- Upgrading the persistent index performs a one-time rebuild of older snapshot formats.
+- Persisted refreshes validate source hashes, reuse prepared search data and call graph entries, and publish only changed projects. Edited and deleted files are removed from search results, and filesystem notification overflow triggers reconciliation.
+- Generated RDF is stored per project. [Graph storage and migration](docs/graph-storage.md) covers existing imports.
+
+### Fixed
+
+- The HTTP API binds to loopback and requires a bearer token for tools outside the visualization set. Developers running the Vite UI separately can enable its browser origin with `--http-dev-origin`.
+- Source security scans cover the published file inventory. Dependency checks query OSV and report unresolved versions or service failures.
+- Dependency checks now handle Windows paths, Cargo workspace locks, normalized package names and CVSS v3/v4 scores. Malformed workspace patterns are reported individually so other workspaces can still be checked. Upgrade suggestions for exact Cargo manifest pins are verified against OSV.
+- Remote Git checkouts validate their destination and stop stalled transports. Language server shutdown attempts to reap every registered process.
+- Watched projects can publish edits and deletions while symbol lookups wait for a language server. Type checks on subdirectories use the same test-file exclusions as checks on the whole project.
+- The visualization applies file and symbol filters and shows the server’s authorization and index-readiness messages.
+- The installers verify release checksums across platforms, including Git Bash installations under Windows paths with spaces and backslashes. PowerShell resolves relative install directories from the current shell location.
+
 ## [1.7.2] - 2026-10-07
 
 ### Fixed

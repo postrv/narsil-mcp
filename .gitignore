@@ -48,6 +48,7 @@ logs/
 docs/archive/
 
 # Test artifacts
+__pycache__/
 *.profraw
 *.profdata
 coverage/

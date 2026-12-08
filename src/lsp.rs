@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -72,17 +72,21 @@ struct LspError {
 
 /// A running LSP server process
 struct LspProcess {
-    _child: Child,
+    child: Mutex<Child>,
+    alive: Arc<AtomicBool>,
     stdin: Arc<Mutex<ChildStdin>>,
     pending_requests: Arc<DashMap<i64, tokio::sync::oneshot::Sender<Value>>>,
     next_id: Arc<AtomicI64>,
     capabilities: Arc<RwLock<Option<ServerCapabilities>>>,
 }
 
+type ServerSlot = Arc<Mutex<Option<Arc<LspProcess>>>>;
+
 /// Manager for LSP clients per language
 pub struct LspManager {
     config: LspConfig,
-    servers: DashMap<String, Arc<LspProcess>>,
+    servers: DashMap<String, ServerSlot>,
+    lifecycle: RwLock<()>,
     workspace_roots: Vec<PathBuf>,
 }
 
@@ -92,6 +96,7 @@ impl LspManager {
         Self {
             config,
             servers: DashMap::new(),
+            lifecycle: RwLock::new(()),
             workspace_roots,
         }
     }
@@ -101,6 +106,11 @@ impl LspManager {
     /// Phase B2: Callers can use this to avoid async overhead when LSP is disabled
     pub fn is_enabled(&self) -> bool {
         self.config.enabled
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn pause_requests(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.lifecycle.write().await
     }
 
     /// Check if LSP is enabled for a language
@@ -117,17 +127,18 @@ impl LspManager {
 
     /// Get or start an LSP server for a language
     async fn get_or_start_server(&self, language: &str) -> Result<Arc<LspProcess>> {
-        // Check if server already running
-        if let Some(server) = self.servers.get(language) {
-            return Ok(server.clone());
+        let _lifecycle = self.lifecycle.read().await;
+        let slot = self.servers.entry(language.to_owned()).or_default().clone();
+        let mut current = slot.lock().await;
+        if let Some(process) = current
+            .as_ref()
+            .filter(|process| process.alive.load(Ordering::Acquire))
+        {
+            return Ok(Arc::clone(process));
         }
-
-        // Start new server
-        let server = self.start_server(language).await?;
-        let server_arc = Arc::new(server);
-        self.servers
-            .insert(language.to_string(), server_arc.clone());
-        Ok(server_arc)
+        let process = Arc::new(self.start_server(language).await?);
+        *current = Some(Arc::clone(&process));
+        Ok(process)
     }
 
     /// Start an LSP server process
@@ -146,6 +157,7 @@ impl LspManager {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .spawn()
             .context("Failed to spawn LSP server")?;
 
@@ -157,23 +169,32 @@ impl LspManager {
         let capabilities = Arc::new(RwLock::new(None));
 
         // Spawn response handler task
-        let pending_clone = pending_requests.clone();
+        let pending_clone = Arc::clone(&pending_requests);
+        let alive = Arc::new(AtomicBool::new(true));
+        let reader_alive = Arc::clone(&alive);
         tokio::spawn(async move {
-            if let Err(e) = Self::handle_responses(stdout, pending_clone).await {
+            if let Err(e) = Self::handle_responses(stdout, Arc::clone(&pending_clone)).await {
                 warn!("LSP response handler error: {}", e);
             }
+            reader_alive.store(false, Ordering::Release);
+            pending_clone.clear();
         });
 
-        let process = LspProcess {
-            _child: child,
+        let mut process = LspProcess {
+            child: Mutex::new(child),
+            alive,
             stdin: Arc::new(Mutex::new(stdin)),
             pending_requests,
             next_id,
             capabilities,
         };
 
-        // Initialize the server
-        self.initialize_server(&process, language).await?;
+        if let Err(error) = self.initialize_server(&process, language).await {
+            process.child.get_mut().kill().await.with_context(|| {
+                format!("Failed to reap LSP server after initialization failed: {error:#}")
+            })?;
+            return Err(error);
+        }
 
         Ok(process)
     }
@@ -211,12 +232,12 @@ impl LspManager {
                 debug!("Received LSP message: {:?}", message);
 
                 // Handle response
-                if let Some(id) = message.id {
+                if let Some(id) = message.id.filter(|_| message.method.is_none()) {
                     if let Some((_, tx)) = pending_requests.remove(&id) {
-                        if let Some(result) = message.result {
-                            let _ = tx.send(result);
-                        } else if let Some(error) = message.error {
+                        if let Some(error) = message.error {
                             warn!("LSP error response: {:?}", error);
+                        } else {
+                            let _ = tx.send(message.result.unwrap_or(Value::Null));
                         }
                     }
                 }
@@ -252,45 +273,51 @@ impl LspManager {
         let (tx, rx) = tokio::sync::oneshot::channel();
         process.pending_requests.insert(id, tx);
 
-        // Send request
-        {
-            let mut stdin = process.stdin.lock().await;
-            stdin.write_all(content.as_bytes()).await?;
-            stdin.flush().await?;
+        // Cancellation, timeouts and write failures must release their request slot.
+        struct Pending<'a>(&'a LspProcess, i64);
+        impl Drop for Pending<'_> {
+            fn drop(&mut self) {
+                self.0.pending_requests.remove(&self.1);
+            }
         }
-
-        // Wait for response with timeout
-        let response = timeout(Duration::from_millis(self.config.timeout_ms), rx)
-            .await
-            .context("LSP request timeout")?
-            .context("Response channel closed")?;
-
-        Ok(response)
+        let _pending = Pending(process, id);
+        timeout(Duration::from_millis(self.config.timeout_ms), async {
+            {
+                let mut stdin = process.stdin.lock().await;
+                stdin.write_all(content.as_bytes()).await?;
+                stdin.flush().await?;
+            }
+            rx.await.context("LSP response channel closed")
+        })
+        .await
+        .context("LSP request timeout")?
     }
 
     /// Initialize the LSP server
     async fn initialize_server(&self, process: &LspProcess, language: &str) -> Result<()> {
-        let workspace_root = self
+        let workspace_folders = self
             .workspace_roots
-            .first()
-            .cloned()
-            .unwrap_or_else(|| PathBuf::from("."));
-
-        let workspace_folder = WorkspaceFolder {
-            uri: Url::from_file_path(&workspace_root).unwrap(),
-            name: workspace_root
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("workspace")
-                .to_string(),
-        };
+            .iter()
+            .map(|root| -> Result<WorkspaceFolder> {
+                let path = std::path::absolute(root)?;
+                Ok(WorkspaceFolder {
+                    uri: Url::from_file_path(&path)
+                        .map_err(|_| anyhow!("Invalid LSP workspace: {}", path.display()))?,
+                    name: path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("workspace")
+                        .to_owned(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
 
         // Use struct update syntax to avoid explicitly setting deprecated fields (root_uri, root_path)
         let init_params = InitializeParams {
             process_id: Some(std::process::id()),
             capabilities: ClientCapabilities::default(),
             trace: Some(TraceValue::Off),
-            workspace_folders: Some(vec![workspace_folder]),
+            workspace_folders: Some(workspace_folders),
             client_info: Some(ClientInfo {
                 name: "narsil-mcp".to_string(),
                 version: Some(env!("CARGO_PKG_VERSION").to_string()),
@@ -546,55 +573,51 @@ impl LspManager {
         }
     }
 
-    /// Shutdown all LSP servers
+    /// Shut down and reap every registered language server.
+    ///
+    /// # Errors
+    /// Reports termination failures after attempting every server.
     pub async fn shutdown_all(&self) -> Result<()> {
-        for entry in self.servers.iter() {
-            let language = entry.key();
-            let process = entry.value();
-
-            info!("Shutting down LSP server for {}", language);
-
-            // Send shutdown request
-            let _ = self
-                .send_request(process, "shutdown", serde_json::json!({}))
-                .await;
-
-            // Send exit notification
-            let notification = LspMessage {
-                jsonrpc: "2.0".to_string(),
-                id: None,
-                method: Some("exit".to_string()),
-                params: None,
-                result: None,
-                error: None,
+        let _lifecycle = self.lifecycle.write().await;
+        let slots: Vec<_> = self
+            .servers
+            .iter()
+            .map(|entry| (entry.key().clone(), entry.value().clone()))
+            .collect();
+        let mut failures = Vec::new();
+        let exit = r#"{"jsonrpc":"2.0","method":"exit"}"#;
+        let content = format!("Content-Length: {}\r\n\r\n{exit}", exit.len());
+        for (language, slot) in slots {
+            let Some(process) = slot.lock().await.take() else {
+                continue;
             };
-
-            let json = serde_json::to_string(&notification)?;
-            let content = format!("Content-Length: {}\r\n\r\n{}", json.len(), json);
-
-            {
+            info!("Shutting down LSP server for {}", language);
+            let _ = self.send_request(&process, "shutdown", Value::Null).await;
+            let mut child = process.child.lock().await;
+            let graceful = timeout(Duration::from_millis(self.config.timeout_ms), async {
                 let mut stdin = process.stdin.lock().await;
-                let _ = stdin.write_all(content.as_bytes()).await;
-                let _ = stdin.flush().await;
+                stdin.write_all(content.as_bytes()).await?;
+                stdin.flush().await?;
+                child.wait().await
+            })
+            .await;
+            if !matches!(graceful, Ok(Ok(_))) {
+                // A server can exit before reading the notification.
+                if let Err(error) = child.kill().await {
+                    if !matches!(child.try_wait(), Ok(Some(_))) {
+                        failures.push(format!("{language}: {error}"));
+                    }
+                }
             }
         }
 
         self.servers.clear();
+        anyhow::ensure!(
+            failures.is_empty(),
+            "Failed to reap LSP servers: {}",
+            failures.join(", ")
+        );
         Ok(())
-    }
-}
-
-impl Drop for LspManager {
-    fn drop(&mut self) {
-        // Best effort cleanup - spawn a blocking task
-        let servers = std::mem::take(&mut self.servers);
-        std::thread::spawn(move || {
-            for entry in servers.iter() {
-                let process = entry.value();
-                // Kill process on drop
-                let _ = process;
-            }
-        });
     }
 }
 
@@ -626,6 +649,158 @@ fn marked_string_to_markdown(marked: &MarkedString) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shutdown_reaps_a_stalled_child_and_clears_an_exited_child() -> Result<()> {
+        let manager = LspManager::new(
+            LspConfig {
+                timeout_ms: 100,
+                ..LspConfig::default()
+            },
+            Vec::new(),
+        );
+        let mut children = Vec::new();
+        for language in ["exited", "stalled"] {
+            // Git reads the input as one blob until EOF, without replying to LSP requests.
+            let mut child = tokio::process::Command::new("git")
+                .args(["hash-object", "--stdin"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()?;
+            let stdin = child.stdin.take().context("fixture stdin")?;
+            if language == "exited" {
+                child.kill().await?;
+            }
+            let process = Arc::new(LspProcess {
+                child: Mutex::new(child),
+                alive: Arc::new(AtomicBool::new(true)),
+                stdin: Arc::new(Mutex::new(stdin)),
+                pending_requests: Arc::default(),
+                next_id: Arc::new(AtomicI64::new(1)),
+                capabilities: Arc::default(),
+            });
+            manager
+                .servers
+                .insert(language.into(), Arc::new(Mutex::new(Some(process.clone()))));
+            children.push(process);
+        }
+        manager.shutdown_all().await?;
+        assert!(manager.servers.is_empty());
+        for process in children {
+            assert!(process.child.lock().await.try_wait()?.is_some());
+            assert!(process.pending_requests.is_empty());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_initialization_shares_one_child_and_shutdown_reaps_it() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir()?;
+        let script = root.path().join("fixture-lsp");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, os, pathlib, sys
+record = pathlib.Path(__file__).parent / "events"
+def note(s):
+    with record.open("a") as out: print(s, file=out)
+note("started " + str(os.getpid()))
+while True:
+    line = sys.stdin.buffer.readline()
+    if not line: break
+    length = int(line.split(b":")[1])
+    sys.stdin.buffer.readline()
+    msg = json.loads(sys.stdin.buffer.read(length))
+    if msg["method"] == "exit":
+        note("exited")
+        break
+    if "id" in msg:
+        result = {"capabilities": {}} if msg["method"] == "initialize" else None
+        body = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}).encode()
+        sys.stdout.buffer.write(("Content-Length: %d\r\n\r\n" % len(body)).encode() + body)
+        sys.stdout.buffer.flush()
+"#,
+        )?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))?;
+        let config = LspConfig {
+            enabled: true,
+            enabled_languages: HashMap::from([("rust".into(), true)]),
+            server_paths: HashMap::from([("rust".into(), script)]),
+            timeout_ms: 5000,
+        };
+        let manager = LspManager::new(config, vec![root.path().to_owned()]);
+        let (a, b) = tokio::try_join!(
+            manager.get_or_start_server("rust"),
+            manager.get_or_start_server("rust")
+        )?;
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(manager
+            .get_hover("rust", &root.path().join("lib.rs"), 0, 0)
+            .await?
+            .is_none());
+        manager.shutdown_all().await?;
+        let events = std::fs::read_to_string(root.path().join("events"))?;
+        assert_eq!(
+            events
+                .lines()
+                .filter(|line| line.starts_with("started"))
+                .count(),
+            1
+        );
+        assert_eq!(events.lines().filter(|line| *line == "exited").count(), 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_initialization_terminates_the_unregistered_child() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir()?;
+        let script = root.path().join("invalid-initialize-lsp");
+        let pidfile = root.path().join("child.pid");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+printf '%s' "$$" > "${0%/*}/child.pid"
+IFS= read -r header || exit 1
+body='{"jsonrpc":"2.0","id":1,"result":{}}'
+printf 'Content-Length: %d\r\n\r\n%s' "${#body}" "$body"
+exec /bin/sleep 30
+"#,
+        )?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))?;
+        let manager = LspManager::new(
+            LspConfig {
+                timeout_ms: 10_000,
+                server_paths: HashMap::from([("rust".into(), script)]),
+                ..LspConfig::default()
+            },
+            vec![root.path().into()],
+        );
+        let error = manager
+            .get_or_start_server("rust")
+            .await
+            .err()
+            .context("the fixture omitted its required capabilities")?;
+        assert!(
+            error.to_string().contains("missing field `capabilities`"),
+            "{error:#}"
+        );
+        let pid = std::fs::read_to_string(pidfile)?;
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid])
+            .stderr(Stdio::null())
+            .status()?;
+        assert!(
+            !alive.success(),
+            "failed initialization left child {pid} behind"
+        );
+        Ok(())
+    }
 
     #[test]
     fn test_lsp_config_default() {

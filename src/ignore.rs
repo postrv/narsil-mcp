@@ -64,9 +64,10 @@ pub struct IndexLimits {
     pub max_file_size: u64,
     /// Index at most this many files per repository after ignore.
     pub max_index_files: usize,
-    /// Bound the in-memory file-content cache.
+    /// Legacy secondary-cache limit, retained for configuration compatibility.
+    /// Source text is held once in the full search index.
     pub max_cached_files: usize,
-    /// Drop a watch batch larger than this (package-install storms).
+    /// Coalesce larger watch batches into one project reconciliation.
     pub watch_burst_limit: usize,
 }
 
@@ -149,10 +150,12 @@ impl IgnoreService {
     /// True when `path` should not be indexed, watched, or walked as source.
     #[must_use]
     pub fn is_ignored(&self, path: &Path) -> bool {
-        if is_symlink(path) {
-            return true;
-        }
-        if path.components().any(|component| {
+        is_symlink(path) || self.matches_ignored_path(path)
+    }
+
+    fn matches_ignored_path(&self, path: &Path) -> bool {
+        let relative = path.strip_prefix(&self.root).unwrap_or(path);
+        if relative.components().any(|component| {
             component
                 .as_os_str()
                 .to_str()
@@ -189,12 +192,22 @@ impl IgnoreService {
     /// True when a file is small enough and not ignored.
     #[must_use]
     pub fn should_index_file(&self, path: &Path, max_file_size: u64) -> bool {
-        if self.is_ignored(path) {
-            return false;
+        self.check_index_file(path, max_file_size).unwrap_or(false)
+    }
+
+    /// Check file eligibility while preserving I/O errors for the publication and coverage reports.
+    pub(crate) fn check_index_file(
+        &self,
+        path: &Path,
+        max_file_size: u64,
+    ) -> std::io::Result<bool> {
+        if self.matches_ignored_path(path) {
+            return Ok(false);
         }
-        match std::fs::metadata(path) {
-            Ok(meta) => meta.is_file() && meta.len() <= max_file_size,
-            Err(_) => false,
+        match path.symlink_metadata() {
+            Ok(meta) => Ok(meta.is_file() && meta.len() <= max_file_size),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
         }
     }
 
@@ -367,12 +380,21 @@ mod tests {
     }
 
     #[test]
+    fn explicit_repository_below_a_denied_ancestor_uses_relative_ignore_rules() {
+        let root = Path::new("/build/project");
+        let ignore = IgnoreService::for_repo(root);
+        assert!(!ignore.is_ignored(&root.join("src/lib.rs")));
+        assert!(ignore.is_ignored(&root.join("build/generated.rs")));
+    }
+
+    #[test]
     fn should_descend_blocks_denied_and_symlinks() {
         let ignore = IgnoreService::for_repo(Path::new("/repo"));
         assert!(!ignore.should_descend(OsStr::new("node_modules"), None));
         assert!(ignore.should_descend(OsStr::new("src"), None));
     }
 
+    #[cfg(unix)]
     #[test]
     fn skips_symlinks() {
         let dir = tempdir().unwrap();
@@ -380,12 +402,9 @@ mod tests {
         let link = dir.path().join("link");
         fs::create_dir(&target).unwrap();
         fs::write(target.join("foo.rs"), "fn main() {}").unwrap();
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&target, &link).unwrap();
-            let ignore = IgnoreService::for_repo(dir.path());
-            assert!(ignore.is_ignored(&link));
-        }
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let ignore = IgnoreService::for_repo(dir.path());
+        assert!(ignore.is_ignored(&link));
     }
 
     #[test]

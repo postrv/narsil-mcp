@@ -143,7 +143,7 @@ struct SymbolBoundary {
 /// AST-aware code chunker
 pub struct AstChunker {
     config: ChunkerConfig,
-    parser: LanguageParser,
+    parser: std::sync::Arc<LanguageParser>,
 }
 
 impl AstChunker {
@@ -151,7 +151,9 @@ impl AstChunker {
     pub fn new() -> Self {
         Self {
             config: ChunkerConfig::default(),
-            parser: LanguageParser::new().expect("Failed to create language parser"),
+            parser: std::sync::Arc::new(
+                LanguageParser::new().expect("Failed to create language parser"),
+            ),
         }
     }
 
@@ -159,7 +161,17 @@ impl AstChunker {
     pub fn with_config(config: ChunkerConfig) -> Self {
         Self {
             config,
-            parser: LanguageParser::new().expect("Failed to create language parser"),
+            parser: std::sync::Arc::new(
+                LanguageParser::new().expect("Failed to create language parser"),
+            ),
+        }
+    }
+
+    #[cfg(feature = "native")]
+    pub(crate) fn with_parser(parser: std::sync::Arc<LanguageParser>) -> Self {
+        Self {
+            parser,
+            config: ChunkerConfig::default(),
         }
     }
 
@@ -854,16 +866,18 @@ pub struct ChunkingStats {
 
 impl ChunkingStats {
     pub fn from_chunks(chunks: &[CodeChunk]) -> Self {
-        if chunks.is_empty() {
-            return Self::default();
-        }
+        Self::from_chunks_iter(chunks.iter())
+    }
 
+    pub(crate) fn from_chunks_iter<'a>(chunks: impl Iterator<Item = &'a CodeChunk>) -> Self {
+        let mut count = 0;
         let mut by_type: HashMap<ChunkType, usize> = HashMap::new();
         let mut total_lines = 0;
         let mut max_lines = 0;
         let mut min_lines = usize::MAX;
 
         for chunk in chunks {
+            count += 1;
             let lines = chunk.end_line.saturating_sub(chunk.start_line) + 1;
             *by_type.entry(chunk.chunk_type).or_default() += 1;
             total_lines += lines;
@@ -872,9 +886,9 @@ impl ChunkingStats {
         }
 
         Self {
-            total_chunks: chunks.len(),
+            total_chunks: count,
             by_type,
-            avg_chunk_lines: total_lines as f64 / chunks.len() as f64,
+            avg_chunk_lines: total_lines as f64 / count.max(1) as f64,
             max_chunk_lines: max_lines,
             min_chunk_lines: if min_lines == usize::MAX {
                 0

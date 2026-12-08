@@ -6,9 +6,9 @@
 //! This is a Phase 3 feature - semantic embeddings for "find similar code" queries.
 
 use parking_lot::RwLock;
+use parking_lot::{RwLockReadGuard, RwLockWriteGuard};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use crate::search::tokenize_code;
 
@@ -46,6 +46,11 @@ impl TfIdfEmbedding {
 
     /// Add a document to update the IDF statistics
     pub fn add_document(&mut self, text: &str) {
+        self.observe(text);
+        self.rebuild_vocabulary();
+    }
+
+    fn observe(&mut self, text: &str) {
         let tokens = tokenize_code(text);
         let unique_tokens: std::collections::HashSet<_> = tokens.into_iter().collect();
 
@@ -54,14 +59,13 @@ impl TfIdfEmbedding {
         }
 
         self.total_docs += 1;
-        self.rebuild_vocabulary();
     }
 
     /// Rebuild vocabulary from most frequent terms
     fn rebuild_vocabulary(&mut self) {
         // Sort terms by document frequency (descending)
         let mut terms: Vec<_> = self.document_freq.iter().collect();
-        terms.sort_by(|a, b| b.1.cmp(a.1));
+        terms.sort_unstable_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
 
         // Take top N terms for vocabulary
         self.vocabulary.clear();
@@ -187,24 +191,19 @@ pub struct SimilarityResult {
 /// Vector store for caching embeddings
 pub struct VectorStore {
     /// Embedded documents
-    documents: Vec<EmbeddedDocument>,
-    /// Index for fast lookup by ID
-    id_to_idx: HashMap<String, usize>,
+    documents: HashMap<String, EmbeddedDocument>,
 }
 
 impl VectorStore {
     pub fn new() -> Self {
         Self {
-            documents: Vec::new(),
-            id_to_idx: HashMap::new(),
+            documents: HashMap::new(),
         }
     }
 
     /// Add a document with its embedding
     pub fn add(&mut self, doc: EmbeddedDocument) {
-        let idx = self.documents.len();
-        self.id_to_idx.insert(doc.id.clone(), idx);
-        self.documents.push(doc);
+        self.documents.insert(doc.id.clone(), doc);
     }
 
     /// Find similar documents to a query embedding
@@ -213,36 +212,35 @@ impl VectorStore {
         query_embedding: &[f32],
         max_results: usize,
     ) -> Vec<SimilarityResult> {
-        let mut results: Vec<_> = self
+        self.find_matching(query_embedding, max_results, |_| true)
+    }
+
+    fn find_matching(
+        &self,
+        query_embedding: &[f32],
+        max_results: usize,
+        include: impl Fn(&str) -> bool,
+    ) -> Vec<SimilarityResult> {
+        let mut scores: Vec<_> = self
             .documents
-            .iter()
-            .map(|doc| {
-                let similarity = cosine_similarity(query_embedding, &doc.embedding);
-                SimilarityResult {
-                    document: doc.clone(),
-                    similarity,
-                }
-            })
+            .values()
+            .filter(|doc| include(&doc.file_path))
+            .map(|doc| (cosine_similarity(query_embedding, &doc.embedding), doc))
             .collect();
-
-        // Sort by similarity (descending)
-        results.sort_by(|a, b| {
-            b.similarity
-                .partial_cmp(&a.similarity)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        // Take top results
-        results.truncate(max_results);
-
-        results
+        scores.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+        scores
+            .into_iter()
+            .take(max_results)
+            .map(|(similarity, doc)| SimilarityResult {
+                similarity,
+                document: doc.clone(),
+            })
+            .collect()
     }
 
     /// Get document by ID
     pub fn get(&self, id: &str) -> Option<&EmbeddedDocument> {
-        self.id_to_idx
-            .get(id)
-            .and_then(|&idx| self.documents.get(idx))
+        self.documents.get(id)
     }
 
     /// Get number of documents
@@ -258,7 +256,6 @@ impl VectorStore {
     /// Clear the store
     pub fn clear(&mut self) {
         self.documents.clear();
-        self.id_to_idx.clear();
     }
 }
 
@@ -317,19 +314,28 @@ impl Default for ConcurrentVectorStore {
 
 /// Embedding engine that combines provider and store
 pub struct EmbeddingEngine {
-    provider: Arc<RwLock<TfIdfEmbedding>>,
-    store: Arc<ConcurrentVectorStore>,
+    corpus: RwLock<EmbeddingCorpus>,
+}
+
+struct EmbeddingCorpus {
+    provider: TfIdfEmbedding,
+    store: VectorStore,
+    dirty: bool,
 }
 
 impl EmbeddingEngine {
+    #[must_use]
     pub fn new(max_vocab_size: usize) -> Self {
         Self {
-            provider: Arc::new(RwLock::new(TfIdfEmbedding::new(max_vocab_size))),
-            store: Arc::new(ConcurrentVectorStore::new()),
+            corpus: RwLock::new(EmbeddingCorpus {
+                provider: TfIdfEmbedding::new(max_vocab_size),
+                store: VectorStore::new(),
+                dirty: false,
+            }),
         }
     }
 
-    /// Index a code snippet
+    /// Index the text now and defer building vectors until similarity search needs them.
     pub fn index_snippet(
         &self,
         id: String,
@@ -338,58 +344,111 @@ impl EmbeddingEngine {
         start_line: usize,
         end_line: usize,
     ) {
-        // Update IDF statistics
-        self.provider.write().add_document(&content);
-
-        // Generate embedding
-        let embedding = self.provider.read().embed(&content);
-
-        // Store the embedded document
-        self.store.add(EmbeddedDocument {
+        let mut corpus = self.corpus.write();
+        corpus.store.add(EmbeddedDocument {
             id,
             file_path,
             content,
             start_line,
             end_line,
-            embedding,
+            embedding: Vec::new(),
         });
+        corpus.dirty = true;
     }
 
-    /// Find similar code to a query string
-    pub fn find_similar_code(&self, query: &str, max_results: usize) -> Vec<SimilarityResult> {
-        let query_embedding = self.provider.read().embed(query);
-        self.store.find_similar(&query_embedding, max_results)
+    #[cfg(feature = "native")]
+    pub(crate) fn remove_document(&self, id: &str) {
+        let mut corpus = self.corpus.write();
+        corpus.dirty |= corpus.store.documents.remove(id).is_some();
     }
 
-    /// Find code similar to a specific document
-    pub fn find_similar_to_doc(&self, doc_id: &str, max_results: usize) -> Vec<SimilarityResult> {
-        if let Some(doc) = self.store.get(doc_id) {
-            self.store.find_similar(&doc.embedding, max_results)
-        } else {
-            Vec::new()
+    /// Remove all signatures contributed by this file.
+    pub fn remove_file(&self, path: &str) {
+        let mut corpus = self.corpus.write();
+        let before = corpus.store.len();
+        corpus
+            .store
+            .documents
+            .retain(|_, doc| doc.file_path != path);
+        corpus.dirty |= before != corpus.store.len();
+    }
+
+    // The vocabulary and every stored vector must use the same term coordinates.
+    fn prepared(&self) -> RwLockReadGuard<'_, EmbeddingCorpus> {
+        let corpus = self.corpus.read();
+        if !corpus.dirty {
+            return corpus;
         }
+        drop(corpus);
+        let mut corpus = self.corpus.write();
+        if corpus.dirty {
+            let mut provider = TfIdfEmbedding::new(corpus.provider.max_vocab_size);
+            for doc in corpus.store.documents.values() {
+                provider.observe(&doc.content);
+            }
+            provider.rebuild_vocabulary();
+            for doc in corpus.store.documents.values_mut() {
+                doc.embedding = provider.embed(&doc.content);
+            }
+            corpus.provider = provider;
+            corpus.dirty = false;
+        }
+        RwLockWriteGuard::downgrade(corpus)
     }
 
-    /// Get statistics
+    #[must_use]
+    pub fn find_similar_code(&self, query: &str, max_results: usize) -> Vec<SimilarityResult> {
+        self.find_similar_matching(query, max_results, |_| true)
+    }
+
+    pub(crate) fn find_similar_matching(
+        &self,
+        query: &str,
+        max_results: usize,
+        include: impl Fn(&str) -> bool,
+    ) -> Vec<SimilarityResult> {
+        let corpus = self.prepared();
+        corpus
+            .store
+            .find_matching(&corpus.provider.embed(query), max_results, include)
+    }
+
+    #[must_use]
+    pub fn find_similar_to_doc(&self, doc_id: &str, max_results: usize) -> Vec<SimilarityResult> {
+        let corpus = self.prepared();
+        corpus.store.get(doc_id).map_or_else(Vec::new, |doc| {
+            corpus.store.find_similar(&doc.embedding, max_results)
+        })
+    }
+
+    #[must_use]
     pub fn stats(&self) -> (EmbeddingStats, usize) {
-        let embedding_stats = self.provider.read().stats();
-        let doc_count = self.store.len();
-        (embedding_stats, doc_count)
+        let corpus = self.prepared();
+        (corpus.provider.stats(), corpus.store.len())
     }
 
-    /// Clear all data
     pub fn clear(&self) {
-        self.store.clear();
-        let mut provider = self.provider.write();
-        provider.document_freq.clear();
-        provider.total_docs = 0;
-        provider.vocabulary.clear();
+        let mut corpus = self.corpus.write();
+        corpus.store.clear();
+        corpus.provider = TfIdfEmbedding::new(corpus.provider.max_vocab_size);
+        corpus.dirty = false;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_vectors_use_the_current_vocabulary() {
+        let engine = EmbeddingEngine::new(8);
+        for (id, content) in [("a", "amber"), ("b", "bronze"), ("c", "bronze")] {
+            engine.index_snippet(id.into(), id.into(), content.into(), 1, 1);
+        }
+        let results = engine.find_similar_code("amber", 3);
+        assert_eq!(results[0].document.id, "a");
+        assert!(results[0].similarity > 0.99);
+    }
 
     #[test]
     fn test_tfidf_embedding() {

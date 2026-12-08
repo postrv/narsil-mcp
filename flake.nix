@@ -28,7 +28,8 @@
           pname = "narsil-mcp-frontend";
           inherit version;
           src = ./frontend;
-          npmDepsHash = "sha256-zwO2ek9o4QMJ9jeTzPVGZzgG46NEpHEnpE5OMiXXixQ=";
+          npmDeps = pkgs.importNpmLock { npmRoot = ./frontend; };
+          npmConfigHook = pkgs.importNpmLock.npmConfigHook;
           # The build script is "tsc -b && vite build"
           buildPhase = ''
             npm run build
@@ -66,7 +67,7 @@
             meta = with pkgs.lib; {
               description = "MCP server for code intelligence";
               homepage = "https://github.com/postrv/narsil-mcp";
-              license = licenses.mit;
+              license = with licenses; [ mit asl20 ];
               maintainers = [ ];
               mainProgram = "narsil-mcp";
             };

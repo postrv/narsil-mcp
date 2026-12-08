@@ -3,9 +3,12 @@
 //! Phase 2 feature - tracks timing for all operations.
 
 use parking_lot::RwLock;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+const TIMING_WINDOW: usize = 4096;
+const INDEX_HISTORY: usize = 256;
 
 /// Statistics for a single metric
 #[derive(Debug, Clone)]
@@ -14,7 +17,7 @@ pub struct MetricStats {
     pub total_ms: u64,
     pub min_ms: u64,
     pub max_ms: u64,
-    samples: Vec<u64>, // Store all samples for percentile calculation
+    samples: VecDeque<u64>, // Recent observations used for percentiles
 }
 
 impl Default for MetricStats {
@@ -24,7 +27,7 @@ impl Default for MetricStats {
             total_ms: 0,
             min_ms: u64::MAX,
             max_ms: 0,
-            samples: Vec::new(),
+            samples: VecDeque::new(),
         }
     }
 }
@@ -39,7 +42,10 @@ impl MetricStats {
         self.total_ms += duration_ms;
         self.min_ms = self.min_ms.min(duration_ms);
         self.max_ms = self.max_ms.max(duration_ms);
-        self.samples.push(duration_ms);
+        if self.samples.len() == TIMING_WINDOW {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(duration_ms);
     }
 
     pub fn avg_ms(&self) -> f64 {
@@ -55,7 +61,7 @@ impl MetricStats {
             return 0;
         }
 
-        let mut sorted = self.samples.clone();
+        let mut sorted: Vec<_> = self.samples.iter().copied().collect();
         sorted.sort_unstable();
 
         let index = ((p / 100.0) * sorted.len() as f64).ceil() as usize;
@@ -90,7 +96,7 @@ pub struct RepoIndexMetrics {
 pub struct Metrics {
     start_time: Instant,
     tool_metrics: Arc<RwLock<HashMap<String, MetricStats>>>,
-    repo_index_metrics: Arc<RwLock<Vec<RepoIndexMetrics>>>,
+    repo_index_metrics: Arc<RwLock<VecDeque<RepoIndexMetrics>>>,
     file_parse_metrics: Arc<RwLock<MetricStats>>,
 }
 
@@ -99,7 +105,7 @@ impl Metrics {
         Self {
             start_time: Instant::now(),
             tool_metrics: Arc::new(RwLock::new(HashMap::new())),
-            repo_index_metrics: Arc::new(RwLock::new(Vec::new())),
+            repo_index_metrics: Arc::new(RwLock::new(VecDeque::new())),
             file_parse_metrics: Arc::new(RwLock::new(MetricStats::new())),
         }
     }
@@ -127,7 +133,11 @@ impl Metrics {
             symbol_count,
             indexed_at: Instant::now(),
         };
-        self.repo_index_metrics.write().push(metric);
+        let mut history = self.repo_index_metrics.write();
+        if history.len() == INDEX_HISTORY {
+            history.pop_front();
+        }
+        history.push_back(metric);
     }
 
     /// Record a single file parsing time
@@ -148,7 +158,7 @@ impl Metrics {
 
     /// Get repository index metrics
     pub fn get_repo_index_metrics(&self) -> Vec<RepoIndexMetrics> {
-        self.repo_index_metrics.read().clone()
+        self.repo_index_metrics.read().iter().cloned().collect()
     }
 
     /// Get file parsing statistics
@@ -314,6 +324,7 @@ impl Metrics {
         let parse_stats = self.get_file_parse_stats();
 
         json!({
+            "process_id": std::process::id(),
             "uptime_seconds": self.uptime_seconds(),
             "uptime_string": self.uptime_string(),
             "total_requests": self.total_requests(),
@@ -342,6 +353,17 @@ impl Default for Metrics {
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn long_lived_owner_keeps_bounded_recent_timings_and_lifetime_counts() {
+        let mut stats = MetricStats::new();
+        for sample in 0..8_192 {
+            stats.record(sample);
+        }
+        assert_eq!(stats.count, 8_192);
+        assert_eq!(stats.samples.len(), 4_096);
+        assert_eq!(stats.percentile(100.0), 8_191);
+    }
 
     #[test]
     fn test_metric_stats_basic() {

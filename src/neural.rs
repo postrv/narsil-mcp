@@ -11,7 +11,6 @@ use anyhow::{bail, Context, Result};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -307,8 +306,9 @@ pub mod onnx {
 // ============================================================================
 
 /// API-based embedding provider (Voyage, OpenAI, etc.)
+#[derive(Clone)]
 pub struct ApiEmbedder {
-    client: reqwest::blocking::Client,
+    client: reqwest::Client,
     endpoint: String,
     model: String,
     api_key: Option<String>,
@@ -316,9 +316,9 @@ pub struct ApiEmbedder {
 }
 
 impl ApiEmbedder {
-    /// Create a reqwest client with security settings (timeout, limits)
-    fn create_secure_client() -> reqwest::blocking::Client {
-        reqwest::blocking::Client::builder()
+    /// Reuse connection pools across requests, including synchronous library callers.
+    fn create_secure_client() -> reqwest::Client {
+        reqwest::Client::builder()
             .timeout(Duration::from_secs(API_REQUEST_TIMEOUT_SECS))
             .connect_timeout(Duration::from_secs(30))
             .build()
@@ -412,6 +412,37 @@ impl EmbeddingBackend for ApiEmbedder {
             }
         }
 
+        // The public backend is synchronous and can be called from a single-threaded
+        // Tokio runtime. One shared HTTP event loop serves concurrent requests without
+        // entering the caller's runtime or creating a thread for each batch.
+        static NETWORK: std::sync::OnceLock<std::io::Result<tokio::runtime::Runtime>> =
+            std::sync::OnceLock::new();
+        let network = NETWORK
+            .get_or_init(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .thread_name("narsil-embeddings")
+                    .enable_all()
+                    .build()
+            })
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("Cannot start embedding HTTP runtime: {error}"))?;
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let client = self.clone();
+        let texts = texts.to_vec();
+        network.spawn(async move {
+            let _ = sender.send(client.request_embeddings(&texts).await);
+        });
+        receiver.recv().context("Embedding HTTP worker stopped")?
+    }
+
+    fn dimension(&self) -> usize {
+        self.dimension
+    }
+}
+
+impl ApiEmbedder {
+    async fn request_embeddings(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         #[derive(Serialize)]
         struct Request<'a> {
             model: &'a str,
@@ -450,40 +481,27 @@ impl EmbeddingBackend for ApiEmbedder {
             });
 
         if let Some(key) = &self.api_key {
-            // Redact API key in logs - only show first/last 4 chars
-            let redacted = if key.len() > 8 {
-                format!("{}...{}", &key[..4], &key[key.len() - 4..])
-            } else {
-                "****".to_string()
-            };
-            tracing::debug!("Using API key: {}", redacted);
+            tracing::debug!("Authenticating embedding request");
             request = request.header("Authorization", format!("Bearer {}", key));
         }
 
-        let mut resp = request.send().context("Failed to send embedding request")?;
+        let mut resp = request
+            .send()
+            .await
+            .context("Failed to send embedding request")?;
 
         let status = resp.status();
 
         // Read response with size limit to prevent memory exhaustion
         let mut limited_body = Vec::new();
-        let mut chunk_buffer = [0u8; 8192];
-        let mut total_read = 0;
-
-        loop {
-            match resp.read(&mut chunk_buffer) {
-                Ok(0) => break, // EOF
-                Ok(n) => {
-                    total_read += n;
-                    if total_read > MAX_RESPONSE_SIZE_BYTES {
-                        bail!(
-                            "Response size exceeds maximum of {} bytes",
-                            MAX_RESPONSE_SIZE_BYTES
-                        );
-                    }
-                    limited_body.extend_from_slice(&chunk_buffer[..n]);
-                }
-                Err(e) => return Err(e).context("Failed to read response body"),
+        while let Some(chunk) = resp.chunk().await.context("Failed to read response body")? {
+            if chunk.len() > MAX_RESPONSE_SIZE_BYTES - limited_body.len() {
+                bail!(
+                    "Response size exceeds maximum of {} bytes",
+                    MAX_RESPONSE_SIZE_BYTES
+                );
             }
+            limited_body.extend_from_slice(&chunk);
         }
 
         let text = String::from_utf8(limited_body).context("Response body is not valid UTF-8")?;
@@ -491,7 +509,7 @@ impl EmbeddingBackend for ApiEmbedder {
         if !status.is_success() {
             // Redact potential sensitive info from error messages
             let safe_text = if text.len() > 500 {
-                format!("{}... (truncated)", &text[..500])
+                format!("{}... (truncated)", &text[..text.floor_char_boundary(500)])
             } else {
                 text.clone()
             };
@@ -501,9 +519,17 @@ impl EmbeddingBackend for ApiEmbedder {
         let response: Response = serde_json::from_str(&text).with_context(|| {
             format!(
                 "Failed to parse embedding response: {}",
-                &text[..text.len().min(200)]
+                &text[..text.floor_char_boundary(200)]
             )
         })?;
+
+        if response.data.len() != texts.len() {
+            bail!(
+                "Embedding service returned {} vectors for {} inputs",
+                response.data.len(),
+                texts.len()
+            );
+        }
 
         // Validate response embedding dimensions
         for (i, emb_data) in response.data.iter().enumerate() {
@@ -518,10 +544,6 @@ impl EmbeddingBackend for ApiEmbedder {
         }
 
         Ok(response.data.into_iter().map(|d| d.embedding).collect())
-    }
-
-    fn dimension(&self) -> usize {
-        self.dimension
     }
 }
 
@@ -659,14 +681,14 @@ pub mod vector_index {
 /// Simple in-memory vector store using linear search
 /// Used when usearch is not available (neural feature not enabled)
 pub struct SimpleVectorStore {
-    embeddings: RwLock<Vec<(String, Vec<f32>)>>,
+    embeddings: RwLock<HashMap<String, Vec<f32>>>,
     dimension: usize,
 }
 
 impl SimpleVectorStore {
     pub fn new(dimension: usize) -> Self {
         Self {
-            embeddings: RwLock::new(Vec::new()),
+            embeddings: RwLock::new(HashMap::new()),
             dimension,
         }
     }
@@ -674,13 +696,23 @@ impl SimpleVectorStore {
     pub fn add(&self, doc_id: &str, embedding: &[f32]) {
         self.embeddings
             .write()
-            .push((doc_id.to_string(), embedding.to_vec()));
+            .insert(doc_id.to_string(), embedding.to_vec());
     }
 
     pub fn search(&self, query: &[f32], k: usize) -> Vec<(String, f32)> {
+        self.search_matching(query, k, |_| true)
+    }
+
+    fn search_matching(
+        &self,
+        query: &[f32],
+        k: usize,
+        include: impl Fn(&str) -> bool,
+    ) -> Vec<(String, f32)> {
         let embeddings = self.embeddings.read();
         let mut results: Vec<(String, f32)> = embeddings
             .iter()
+            .filter(|(id, _)| include(id))
             .map(|(id, emb)| (id.clone(), cosine_similarity(query, emb)))
             .collect();
 
@@ -753,6 +785,8 @@ pub struct NeuralStats {
     pub backend: String,
     pub model: Option<String>,
 }
+
+pub(crate) type PreparedEmbeddings = Vec<(NeuralDocument, Vec<f32>)>;
 
 /// Main neural embedding engine
 pub struct NeuralEngine {
@@ -909,6 +943,34 @@ impl NeuralEngine {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_test_backend(backend: Arc<dyn EmbeddingBackend>) -> Self {
+        let dimension = backend.dimension();
+        Self {
+            backend,
+            store: SimpleVectorStore::new(dimension),
+            documents: RwLock::new(HashMap::new()),
+            config: NeuralConfig {
+                dimension,
+                ..NeuralConfig::default()
+            },
+        }
+    }
+
+    /// Length-prefix the project key so names and paths cannot share a namespace.
+    #[must_use]
+    pub(crate) fn document_id(repo: &str, symbol_id: &str) -> String {
+        format!("{}:{repo}{symbol_id}", repo.len())
+    }
+
+    /// Drop the vector and metadata from a known prior generation.
+    pub(crate) fn remove_document(&self, id: &str) {
+        let mut docs = self.documents.write();
+        let mut embeddings = self.store.embeddings.write();
+        docs.remove(id);
+        embeddings.remove(id);
+    }
+
     /// Index a code snippet
     pub fn index_snippet(
         &self,
@@ -935,27 +997,76 @@ impl NeuralEngine {
         Ok(())
     }
 
-    /// Index multiple snippets in batch (with chunking to respect API limits)
+    /// Index multiple snippets in a batch without exposing partial results if a provider fails.
     pub fn index_batch(&self, items: &[(NeuralDocument,)]) -> Result<()> {
-        const BATCH_SIZE: usize = 96; // Voyage API limit is 128, use 96 for safety
-
-        for chunk in items.chunks(BATCH_SIZE) {
-            let contents: Vec<String> = chunk.iter().map(|(doc,)| doc.content.clone()).collect();
-            let embeddings = self.backend.embed_batch(&contents)?;
-
-            for ((doc,), embedding) in chunk.iter().zip(embeddings.iter()) {
-                self.store.add(&doc.id, embedding);
-                self.documents.write().insert(doc.id.clone(), doc.clone());
-            }
-        }
-
+        let docs = items.iter().map(|(doc,)| doc.clone()).collect();
+        let prepared = self.prepare_batch(docs)?;
+        self.install_batch(prepared);
         Ok(())
+    }
+
+    pub(crate) fn prepare_batch(
+        &self,
+        documents: Vec<NeuralDocument>,
+    ) -> Result<PreparedEmbeddings> {
+        const BATCH_SIZE: usize = 96;
+        let mut vectors = Vec::with_capacity(documents.len());
+        for batch in documents.chunks(BATCH_SIZE) {
+            let texts = batch
+                .iter()
+                .map(|doc| doc.content.clone())
+                .collect::<Vec<_>>();
+            let embeddings = self.backend.embed_batch(&texts)?;
+            anyhow::ensure!(
+                embeddings.len() == batch.len(),
+                "Embedding provider returned the wrong number of vectors"
+            );
+            anyhow::ensure!(
+                embeddings.iter().all(|v| v.len() == self.config.dimension),
+                "Embedding provider returned an unexpected dimension"
+            );
+            vectors.extend(embeddings);
+        }
+        Ok(documents.into_iter().zip(vectors).collect())
+    }
+
+    pub(crate) fn install_batch(&self, batch: PreparedEmbeddings) {
+        let mut docs = self.documents.write();
+        let mut embeddings = self.store.embeddings.write();
+        for (doc, vector) in batch {
+            embeddings.insert(doc.id.clone(), vector);
+            docs.insert(doc.id.clone(), doc);
+        }
     }
 
     /// Search for similar code
     pub fn search(&self, query: &str, k: usize) -> Result<Vec<NeuralSearchResult>> {
+        self.search_project(None, query, k)
+    }
+
+    /// Run embedding inference off the asynchronous server worker.
+    pub(crate) async fn search_project_async(
+        self: Arc<Self>,
+        project: Option<String>,
+        query: String,
+        k: usize,
+    ) -> Result<Vec<NeuralSearchResult>> {
+        tokio::task::spawn_blocking(move || self.search_project(project.as_deref(), &query, k))
+            .await?
+    }
+
+    /// Apply the repository scope before selecting the top matches.
+    pub(crate) fn search_project(
+        &self,
+        project: Option<&str>,
+        query: &str,
+        k: usize,
+    ) -> Result<Vec<NeuralSearchResult>> {
         let query_embedding = self.backend.embed(query)?;
-        let results = self.store.search(&query_embedding, k);
+        let prefix = project.map(|repo| Self::document_id(repo, ""));
+        let results = self.store.search_matching(&query_embedding, k, |id| {
+            prefix.as_ref().is_none_or(|p| id.starts_with(p))
+        });
 
         let documents = self.documents.read();
         Ok(results
@@ -1023,6 +1134,15 @@ mod tests {
     // Global mutex to serialize tests that modify environment variables
     // This prevents race conditions when tests run in parallel
     static ENV_VAR_MUTEX: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn vector_store_replaces_an_existing_document() {
+        let store = SimpleVectorStore::new(2);
+        store.add("same", &[1.0, 0.0]);
+        store.add("same", &[0.0, 1.0]);
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.search(&[1.0, 0.0], 5), vec![("same".into(), 0.0)]);
+    }
 
     #[test]
     fn test_cosine_similarity() {
@@ -1458,6 +1578,46 @@ mod tests {
                 assert!(e.to_string().contains("scheme"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn api_embedder_can_be_used_from_an_async_server() -> Result<()> {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let endpoint = format!("http://{}/embed", listener.local_addr()?);
+        let service = std::thread::spawn(move || -> Result<()> {
+            let (mut connection, _) = listener.accept()?;
+            connection.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut reader = BufReader::new(&connection);
+            let mut length = 0;
+            for line in reader.by_ref().lines() {
+                let line = line?;
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((_, value)) = line
+                    .split_once(':')
+                    .filter(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+                {
+                    length = value.trim().parse::<usize>()?;
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body)?;
+            let request: serde_json::Value = serde_json::from_slice(&body)?;
+            assert_eq!(request["input"][0], "ordinary function");
+            let reply = r#"{"data":[{"embedding":[0.5,0.5]}]}"#;
+            write!(
+                connection,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            )?;
+            Ok(())
+        });
+        let backend = ApiEmbedder::custom(&endpoint, "test", None, 2);
+        assert_eq!(backend.embed("ordinary function")?, [0.5, 0.5]);
+        service.join().unwrap()?;
+        Ok(())
     }
 
     // Security tests for input validation

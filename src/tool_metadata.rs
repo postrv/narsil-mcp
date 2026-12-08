@@ -1113,7 +1113,7 @@ lazy_static! {
 
         map.insert("add_remote_repo", ToolMetadata {
             name: "add_remote_repo",
-            description: "Add a remote GitHub repository for indexing. Clones the repo to a temporary location.",
+            description: "Prepare a durable GitHub checkout for indexing. Open the returned local path as --repos in a Narsil client.",
             category: ToolCategory::Remote,
             tags: ["remote", "github", "clone", "repository"].iter().copied().collect(),
             stability: StabilityLevel::Stable,
@@ -1756,7 +1756,7 @@ lazy_static! {
 
         map.insert("security_gate", ToolMetadata {
             name: "security_gate",
-            description: "Bounded security gate combining scan_security and injection analysis with a PASS/FAIL verdict. Use as a pre-commit or agent quality gate.",
+            description: "Checks the published source with rules and injection analysis. Returns PASS, FAIL for findings at or above the threshold, or INCOMPLETE for unavailable or partial coverage.",
             category: ToolCategory::Security,
             tags: ["workflow", "security", "gate", "owasp", "injection"].iter().copied().collect(),
             stability: StabilityLevel::Beta,

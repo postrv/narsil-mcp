@@ -629,11 +629,7 @@ fn confidence_to_string(confidence: &Confidence) -> String {
 
 /// URL-encodes a path for use in IRIs.
 fn url_encode(path: &str) -> String {
-    path.replace('/', "%2F")
-        .replace(':', "%3A")
-        .replace('#', "%23")
-        .replace(' ', "%20")
-        .replace('@', "%40")
+    crate::validation::sanitize_iri_component(path)
 }
 
 #[cfg(test)]

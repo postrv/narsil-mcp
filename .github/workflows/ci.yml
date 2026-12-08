@@ -14,6 +14,10 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # Keep both macOS configurations and native libraries on the hosted runner.
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
   # Match the release gate so pull requests exercise shipped graph support.
   CI_FEATURES: "native,neural,graph"
 
@@ -38,13 +42,19 @@ jobs:
       - name: Check packed npm command
         run: npm --prefix npm test
 
+  product:
+    uses: ./.github/workflows/product-checks.yml
+
   # Quick checks that fail fast
   lint:
     name: Lint
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
+
+      - name: Check Rust test-count accounting
+        run: python3 -B scripts/test_rust_test_count.py
 
       - name: Check installer release discovery
         run: bash scripts/test-installer.sh
@@ -66,6 +76,9 @@ jobs:
       - name: Clippy (default features)
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      - name: Clippy (standalone graph library)
+        run: cargo clippy --locked --no-default-features --features graph --lib -- -D warnings
+
       - name: Clippy (CI features)
         run: cargo clippy --locked --all-targets --features "$CI_FEATURES" -- -D warnings
 
@@ -74,8 +87,8 @@ jobs:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     needs: lint
-    # Cold Windows graph builds can exceed 30 minutes before the focused check.
-    timeout-minutes: 45
+    # Include cold native dependency builds and both measured suites on macOS.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -93,8 +106,41 @@ jobs:
           prefix-key: "v1-rust"
           cache-on-failure: true
 
-      - name: Run tests
+      - name: Prepare NASM for Windows native dependencies
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/setup-windows-nasm.ps1
+
+      - name: Run the default and feature suites with their macOS test-count gates
+        if: runner.os == 'macOS'
+        run: python3 scripts/check_rust_test_count.py
+
+      - name: Run feature tests
+        if: runner.os != 'macOS'
         run: cargo test --locked --no-fail-fast --features "${{ env.CI_FEATURES }}" --verbose -- --test-threads=1
+
+      - name: Exercise the PowerShell installer with the tested executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/test-installer.ps1 -Binary ./target/debug/narsil-mcp.exe
+
+      - name: Exercise the Git Bash installer with the tested executable
+        if: runner.os == 'Windows'
+        shell: bash
+        run: bash scripts/test-git-bash-installer.sh ./target/debug/narsil-mcp.exe
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install and run the binary with npm 10
+        run: npx --yes --package=npm@10 -- npm --prefix npm run test:installed -- --expect-npm-major 10 --binary ../target/debug/narsil-mcp
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - name: Test the npm 12 launcher and approved install
+        run: |
+          npx --yes --package=npm@12 -- npm --prefix npm test
+          npx --yes --package=npm@12 -- npm --prefix npm run test:installed -- --expect-npm-major 12 --binary ../target/debug/narsil-mcp
 
       - name: Verify local-only graph queries with unified HTTP feature
         run: cargo test --locked --lib --features "graph,oxigraph/http-client" test_external_service -- --test-threads=1
@@ -117,7 +163,7 @@ jobs:
   # Build release binaries
   build-release:
     name: Build Release Binaries
-    needs: [test, security, npm-package]
+    needs: [test, security, npm-package, product]
     uses: ./.github/workflows/build-binaries.yml
     with:
       features: graph

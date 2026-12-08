@@ -13,7 +13,7 @@ let failed = false;
 child.on("error", (error) => {
   failed = true;
   console.error(`Unable to start narsil-mcp native executable: ${error.message}`);
-  console.error("Reinstall narsil-mcp with npm install scripts enabled.");
+  console.error("On npm 12+, run: npm install -g --allow-scripts=narsil-mcp narsil-mcp");
   process.exitCode = 1;
 });
 

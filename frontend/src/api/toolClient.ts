@@ -97,8 +97,8 @@ export async function findSymbols(
   opts?: { path?: string; kind?: string }
 ): Promise<SymbolInfo[]> {
   const args: Record<string, unknown> = { repo };
-  if (opts?.path) args.path = opts.path;
-  if (opts?.kind) args.kind = opts.kind;
+  if (opts?.path) args.file_pattern = opts.path;
+  if (opts?.kind) args.symbol_type = opts.kind;
 
   const resp = await codeIntelClient.callTool({
     tool: 'find_symbols',
@@ -138,24 +138,21 @@ function parseProjectStructure(output: string): ProjectStructureNode[] {
     if (!match) continue;
 
     const indent = match[1].length;
-    let name = match[2].trim();
+    let name = match[2];
 
     // Remove tree drawing characters
-    name = name.replace(/^[│├└─\s]+/, '').trim();
+    name = name.replace(/^[│├└─][│├└─ ]*/, '');
     if (!name) continue;
 
-    // Strip emoji prefix (📁, 🦀, 📝, etc.): skip to the first filename character
-    const nameStart = name.search(/[\w./-]/);
-    if (nameStart > 0) {
-      name = name.substring(nameStart);
-    }
+    // The server emits one file-type icon and a single separator before the filename.
+    name = name.replace(/^\p{Extended_Pictographic}\uFE0F? /u, '');
 
     const isDir = name.endsWith('/');
     if (isDir) name = name.slice(0, -1);
 
     // Strip file size suffix like "(1.2KB)" from file names
     if (!isDir) {
-      name = name.replace(/\s+\([^)]+\)\s*$/, '');
+      name = name.replace(/ \(\d+(?:\.\d+)?(?:B|KB|MB)\)$/, '');
     }
 
     // Pop stack FIRST to find the correct parent at this depth
@@ -187,18 +184,16 @@ function parseProjectStructure(output: string): ProjectStructureNode[] {
 
 function parseSymbolOutput(output: string): SymbolInfo[] {
   const symbols: SymbolInfo[] = [];
-  const lines = output.split('\n');
-
-  for (const line of lines) {
-    // Match lines like "- **function_name** (function) - src/main.rs:42"
-    const match = line.match(/\*\*(\w+)\*\*\s*\((\w+)\)\s*-\s*(.+):(\d+)/);
-    if (match) {
-      symbols.push({
-        name: match[1],
-        kind: match[2],
-        file: match[3],
-        line: parseInt(match[4], 10),
-      });
+  let kind = '';
+  for (const line of output.split('\n')) {
+    const heading = line.match(/^## (\w+)s$/);
+    if (heading) {
+      kind = heading[1].toLowerCase();
+      continue;
+    }
+    const match = line.match(/^- \*\*(.+?)\*\* \(`(.+):(\d+)`\)/);
+    if (kind && match) {
+      symbols.push({ name: match[1], kind, file: match[2], line: Number(match[3]) });
     }
   }
 
@@ -214,16 +209,23 @@ function parseIndexStatus(output: string): IndexStatus {
     features: [],
   };
 
-  const lines = output.split('\n');
-  for (const line of lines) {
-    const reposMatch = line.match(/Repositories:\s*(\d+)/i);
-    if (reposMatch) status.repos = parseInt(reposMatch[1], 10);
+  let section = '';
+  for (const line of output.split('\n')) {
+    if (line.startsWith('## ')) section = line.slice(3);
 
-    const filesMatch = line.match(/Files:\s*(\d+)/i);
-    if (filesMatch) status.files = parseInt(filesMatch[1], 10);
+    if (section === 'Repositories' && line.startsWith('### ')) status.repos++;
+    if (section === 'Enabled Features') {
+      const feature = line.match(/^- \*\*(.+?)\*\*: enabled\b/);
+      if (feature) status.features.push(feature[1]);
+    }
 
-    const symbolsMatch = line.match(/Symbols:\s*(\d+)/i);
-    if (symbolsMatch) status.symbols = parseInt(symbolsMatch[1], 10);
+    const count = line.match(/^(?:- )?(Repositories|Files|Symbols):\s*(\d+)/i);
+    if (!count) continue;
+    switch (count[1].toLowerCase()) {
+      case 'repositories': status.repos = Number(count[2]); break;
+      case 'files': status.files += Number(count[2]); break;
+      case 'symbols': status.symbols += Number(count[2]); break;
+    }
   }
 
   return status;

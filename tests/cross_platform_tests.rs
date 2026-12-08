@@ -187,22 +187,12 @@ fn test_temp_directory_handling() -> Result<()> {
     fs::write(&test_file, "test content")?;
     assert!(test_file.exists(), "Test file should exist");
 
-    // Get the path before dropping
-    let path_copy = temp_path.clone();
-
-    // Drop the temp directory
-    drop(temp_dir);
-
-    // On most platforms, the directory should be cleaned up
-    // (Windows might take longer due to file locking)
-    #[cfg(not(target_os = "windows"))]
-    {
-        assert!(
-            !path_copy.exists(),
-            "Temp directory should be cleaned up: {:?}",
-            path_copy
-        );
-    }
+    temp_dir.close()?;
+    assert!(
+        !temp_path.exists(),
+        "Temp directory still exists: {:?}",
+        temp_path
+    );
 
     Ok(())
 }

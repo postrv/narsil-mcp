@@ -3,11 +3,11 @@
 > The blazing-fast, privacy-first MCP server for deep code intelligence
 
 [![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
-[![Rust](https://img.shields.io/badge/rust-1.70%2B-orange.svg)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-1.91.1%2B-orange.svg)](https://www.rust-lang.org)
 [![Tests](https://img.shields.io/badge/tests-passing-brightgreen.svg)](https://github.com/postrv/narsil-mcp)
 [![MCP](https://img.shields.io/badge/MCP-compatible-blue.svg)](https://modelcontextprotocol.io)
 
-A Rust-powered MCP (Model Context Protocol) server providing AI assistants with deep code understanding through 90 specialized tools.
+A Rust-powered MCP (Model Context Protocol) server providing AI assistants with deep code understanding. Its catalogue includes 93 tools, with availability determined by the transport, preset and enabled features.
 
 ## Why narsil-mcp?
 
@@ -103,11 +103,11 @@ cargo install narsil-mcp
 
 **Node.js/npm (all platforms):**
 ```bash
+# npm 12 and later
+npm install -g --allow-scripts=narsil-mcp narsil-mcp
+# npm 10 and 11
 npm install -g narsil-mcp
-# or
-yarn global add narsil-mcp
-# or
-pnpm add -g narsil-mcp
+narsil-mcp --version
 ```
 
 **Nix:**
@@ -147,7 +147,7 @@ curl -fsSL https://raw.githubusercontent.com/postrv/narsil-mcp/main/install.sh |
 ### From Source
 
 **Prerequisites:**
-- Current stable Rust (this release was verified with Rust 1.98 and 1.99)
+- Rust 1.91.1 or newer for the native server, including graph and API neural support.
 - On Windows: [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/#build-tools-for-visual-studio-2022) with "Desktop development with C++"
 
 ```bash
@@ -179,6 +179,7 @@ cargo build --release --features neural
 cargo build --release --features neural-onnx
 
 # With embedded visualization frontend (~31MB)
+npm --prefix frontend ci && npm --prefix frontend run build
 cargo build --release --features frontend
 
 # Full-featured build with graph + frontend (~40MB)
@@ -201,6 +202,8 @@ cargo build --release --target wasm32-unknown-unknown --no-default-features --fe
 
 > **For detailed installation instructions, troubleshooting, and platform-specific guides**, see [docs/INSTALL.md](docs/INSTALL.md).
 
+The search index retains one copy of each indexed file's source. `NARSIL_MAX_INDEX_FILES` and `NARSIL_MAX_FILE_SIZE` bound the indexed files per project and their individual size. The former secondary source cache has been removed. `NARSIL_MAX_CACHED_FILES` remains accepted for configuration compatibility.
+
 ## Usage
 
 ### Basic Usage
@@ -216,7 +219,7 @@ narsil-mcp --repos ~/projects/project1 --repos ~/projects/project2
 # Enable verbose logging
 narsil-mcp --repos /path/to/project --verbose
 
-# Force re-index on startup
+# Verify the index on startup
 narsil-mcp --repos /path/to/project --reindex
 ```
 
@@ -231,9 +234,25 @@ narsil-mcp --repos C:\Projects\project1 --repos C:\Projects\project2
 # Enable verbose logging
 narsil-mcp --repos C:\Projects\my-project --verbose
 
-# Force re-index on startup
+# Verify the index on startup
 narsil-mcp --repos C:\Projects\my-project --reindex
 ```
+
+### Sharing an index between clients
+
+Editors can launch their usual stdio commands. Clients running under the same user with the same set of canonical project roots and engine settings connect to one local index owner. Each client keeps its own MCP session and tool preset. The owner releases its leases after the last client disconnects. Separate Git worktrees have separate indexes. A bare invocation from a Git subdirectory selects its enclosing worktree. Use an explicit `--repos` path to index a subdirectory independently.
+
+Use `--watch` for live edits. The first client requesting it enables one watcher per project for the owner's lifetime. Native filesystem notifications are the default. For mounts that require polling, set `NARSIL_WATCH_POLL_INTERVAL_MS` to the interval in milliseconds. Directory moves and notification overflow trigger a project reconciliation.
+
+Use `--persist` to keep the index across owner restarts. The first persistent owner records a cache location for each project and reuses it on subsequent launches, including when another client supplies a different `--index-path`. The first run after upgrading rebuilds an older snapshot in the new format. Subsequent `reindex` calls verify file contents and reuse unchanged data without rewriting the snapshot. Run `get_metrics` with `{"format":"json"}` to compare the owner process ID and file parse count across clients.
+
+The optional RDF graph stores generated data per project. See the [graph storage and migration guide](docs/graph-storage.md) for existing imports.
+
+After upgrading from 1.7.x, restart each editor’s MCP session so it launches the shared-owner binary and releases its old watcher. Owners coordinate within one application-data profile. Clients launched under different home profiles can select the same absolute `NARSIL_DATA_HOME` to share an owner.
+
+Simultaneous sessions with partially overlapping repository lists or incompatible engine settings receive a configuration error. Give these clients the same repository list and flags for features such as persistence, Git, and call graphs.
+
+`--http` binds to 127.0.0.1. The embedded UI can use its six read tools from the listener’s own origin. When running the Vite development UI separately, add `--http-dev-origin` to allow `http://localhost:5173` and `http://127.0.0.1:5173`. To enable other tools allowed by the requesting client's configuration, set `NARSIL_HTTP_TOKEN` in that client’s environment and send `Authorization: Bearer <token>`. Closing the last HTTP client releases the port.
 
 ### Full Feature Set
 
@@ -298,27 +317,23 @@ narsil-mcp --repos ~/project --preset minimal
 
 #### Automatic Editor Detection
 
-narsil-mcp detects your editor and applies an optimal preset automatically:
+When you leave the preset unset, narsil-mcp uses the editor name from the MCP connection to select one. The number of tools advertised to your editor depends on the features and categories you enable.
 
-| Editor | Preset | Tools | Context Tokens | Why |
-|--------|--------|-------|----------------|-----|
-| **Zed** | Minimal | 26 | ~4,686 | Fast startup, minimal context |
-| **VS Code** | Balanced | 51 | ~8,948 | Good feature balance |
-| **Claude Desktop** | Full | 90 | ~12,001 | Maximum capabilities |
-
-**Token Savings:**
-- **Minimal preset:** 61% fewer tokens vs Full
-- **Balanced preset:** 25% fewer tokens vs Full
+| Editor | Preset | Tools offered |
+|--------|--------|---------------|
+| **Zed** | Minimal | Core repository, symbol and search tools |
+| **VS Code** | Balanced | Core tools plus selected analysis and integration tools |
+| **Claude Desktop** | Full | All MCP tools available with the current settings |
 
 #### Presets
 
 Choose a preset based on your use case:
 
 ```bash
-# Minimal - Fast, lightweight (Zed, Cursor)
+# Minimal - Fast, lightweight (Zed)
 narsil-mcp --repos ~/project --preset minimal
 
-# Balanced - Good defaults (VS Code, IntelliJ)
+# Balanced - Good defaults (VS Code, Cursor, IntelliJ)
 narsil-mcp --repos ~/project --preset balanced --git --call-graph
 
 # Full - All features (Claude Desktop, comprehensive analysis)
@@ -431,11 +446,12 @@ narsil-mcp config profiles
 Explore call graphs, imports, symbol references, and control flow interactively in your browser.
 
 ```bash
-# Build with embedded frontend
-cargo build --release --features frontend
+# Build the web assets and embed them in the server
+npm --prefix frontend ci && npm --prefix frontend run build
+cargo build --locked --release --features frontend
 
-# Run with HTTP server
-narsil-mcp --repos ~/project --http --call-graph
+# Run the binary with the embedded assets
+./target/release/narsil-mcp --repos ~/project --http --call-graph
 # Open http://localhost:3000
 ```
 
@@ -497,7 +513,7 @@ def process(data):
 
 ### Forgemax Integration (Experimental)
 
-For large-scale agentic workflows, narsil-mcp can be used through [Forgemax](https://github.com/postrv/forgemax) — a Code Mode MCP gateway that collapses all 90 tools into just 2 (`search` + `execute`), reducing tool schema overhead from ~12,000 tokens to ~1,000.
+For large-scale agentic workflows, narsil-mcp can be used through [Forgemax](https://github.com/postrv/forgemax) — a Code Mode MCP gateway that collapses the tool catalogue into just 2 (`search` + `execute`), reducing tool schema overhead from ~12,000 tokens to ~1,000.
 
 ```bash
 # Install Forgemax
@@ -549,9 +565,9 @@ cd /path/to/project
 claude
 ```
 
-Using `.` for `--repos` automatically indexes the current directory. Claude now has access to 90 code intelligence tools.
+Using `.` for `--repos` automatically indexes the current directory. Claude can then query the project with the tools enabled by your preset and server flags.
 
-> **Tip**: Add `--persist --index-path .claude/cache` for faster startup on subsequent runs.
+Add `--persist` to reuse the project snapshot after restarting your editors.
 
 For global configuration, edit `~/.claude/settings.json` instead. See [Claude Code Integration](docs/playbooks/integrations/claude-code.md) for advanced setups.
 
@@ -644,7 +660,7 @@ For **Claude Code** users, we provide a plugin with slash commands and a skill f
 | `/narsil:analyze-function` | Deep dive on specific functions |
 | `/narsil:find-feature` | Find where features are implemented |
 | `/narsil:supply-chain` | Analyze supply chain security |
-| **Skill** | Guides Claude on using 90 tools effectively |
+| **Skill** | Guides Claude on using the tool catalogue effectively |
 | **MCP Config** | Auto-starts narsil-mcp with sensible defaults |
 
 See [narsil-plugin/README.md](narsil-plugin/README.md) for full documentation.
@@ -803,6 +819,8 @@ qualification. See [docs/wasm.md](docs/wasm.md) for the experimental source work
 | `get_security_summary` | Comprehensive security risk assessment |
 
 ### Security Analysis - Rules Engine
+
+Rule scans read the indexed version of each source file in scope. Project ignore rules, supported file types and size limits determine which files enter the index. Tests are excluded by default. The `security_gate` tool reports `PASS` when both scanners finish below the severity threshold, `FAIL` when they finish with qualifying findings, and `INCOMPLETE` when either scanner lacks coverage. The default threshold is high.
 
 | Tool | Description |
 |------|-------------|
@@ -1039,7 +1057,7 @@ export OPENAI_API_KEY="sk-..."  # OpenAI keys start with "sk-"
 # Check .gitignore isn't excluding files
 narsil-mcp --repos /path --verbose  # Shows skipped files
 
-# Force reindex
+# Verify the index
 narsil-mcp --repos /path --reindex
 ```
 
@@ -1147,7 +1165,7 @@ cargo build --release --features graph,frontend
 ### v1.2.x
 
 - **`exclude_tests` parameter** - 22 tools support filtering out test files
-- **npm package** - Install via `npm install -g narsil-mcp`
+- **npm package** - Install via `npm install -g --allow-scripts=narsil-mcp narsil-mcp`
 
 ### v1.1.x
 

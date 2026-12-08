@@ -9,8 +9,8 @@ dependency has been patched.
 
 The candidate resolves these paths:
 
-- `oxigraph 0.5.8 -> oxrdfio 0.2.5 -> oxrdfxml 0.2.3 -> quick-xml 0.37.5`
-- `oxigraph 0.5.8 -> sparesults 0.3.3 -> quick-xml 0.37.5`, also through
+- `oxigraph 0.5.9 -> oxrdfio 0.2.5 -> oxrdfxml 0.2.3 -> quick-xml 0.37.5`
+- `oxigraph 0.5.9 -> sparesults 0.3.3 -> quick-xml 0.37.5`, also through
   `spareval 0.2.6`.
 
 [RUSTSEC-2026-0194](https://rustsec.org/advisories/RUSTSEC-2026-0194.html)
@@ -19,7 +19,7 @@ concerns duplicate-attribute checking in XML readers.
 concerns namespace allocation in `NsReader`. Both are fixed in quick-xml
 0.41.0. Neither advisory lists a CVE alias in the reviewed RustSec data.
 
-The published Oxigraph 0.5.11 family still requires quick-xml `^0.37` in
+The published Oxigraph 0.5.13 family still requires quick-xml `^0.37` in
 oxrdfxml and sparesults, so a compatible lockfile update cannot select the fix.
 Oxigraph's unreleased 0.6 development line includes the
 [upgrade to quick-xml 0.41](https://github.com/oxigraph/oxigraph/commit/e115a6a8dd9213fdf89a20cb72494ab333878218).

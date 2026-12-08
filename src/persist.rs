@@ -3,8 +3,6 @@
 //! Saves index to disk and watches for file changes to update incrementally.
 
 use anyhow::{Context, Result};
-#[cfg(feature = "native")]
-use notify::{Config, Event, EventKind, PollWatcher, RecursiveMode, Watcher};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -15,8 +13,44 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use crate::ignore::{self, IgnoreService, IndexLimits};
+use crate::callgraph::CallNode;
+use crate::search::SearchDocument;
 use crate::symbols::Symbol;
+
+/// Return the canonical identity used for project keys and persistent filenames.
+///
+/// # Errors
+/// Returns the filesystem error if the project cannot be resolved.
+pub fn canonicalize_repository(path: &Path) -> std::io::Result<PathBuf> {
+    let canonical = path.canonicalize()?;
+    #[cfg(windows)]
+    {
+        let portable = normalize_repository_path(canonical.clone());
+        // Trailing dots and reserved device names can require verbatim mode.
+        if portable != canonical && portable.canonicalize().ok().as_ref() == Some(&canonical) {
+            return Ok(portable);
+        }
+    }
+    Ok(canonical)
+}
+
+pub(crate) fn normalize_repository_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use std::path::{Component, Prefix};
+        if let Some(Component::Prefix(prefix)) = path.components().next() {
+            let wide: Vec<_> = path.as_os_str().encode_wide().collect();
+            let normalized = match prefix.kind() {
+                Prefix::VerbatimDisk(_) => wide[4..].to_vec(),
+                Prefix::VerbatimUNC(_, _) => [vec![92, 92], wide[8..].to_vec()].concat(),
+                _ => return path,
+            };
+            return PathBuf::from(std::ffi::OsString::from_wide(&normalized));
+        }
+    }
+    path
+}
 
 /// File metadata for change detection
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,6 +60,10 @@ pub struct FileMetadata {
     pub modified_time: u64,
     pub size: u64,
     pub symbols: Vec<Symbol>,
+    /// Prepared BM25 input, bound to content_hash along with the symbols.
+    pub document: Option<SearchDocument>,
+    /// Unresolved file-local calls, linked after all project definitions are known.
+    pub call_nodes: Option<Vec<CallNode>>,
 }
 
 /// Persisted index structure
@@ -38,8 +76,45 @@ pub struct PersistedIndex {
     pub files: HashMap<PathBuf, FileMetadata>,
 }
 
+/// Serializes the single staging slot with every publisher and orphan recovery.
+struct SnapshotPublication {
+    _lock: std::fs::File,
+    stage: PathBuf,
+}
+
+impl SnapshotPublication {
+    fn begin(target: &Path) -> Result<Self> {
+        let name = target
+            .file_name()
+            .context("Snapshot path has no filename")?;
+        let sibling = |suffix: &str| {
+            let mut filename = name.to_os_string();
+            filename.push(suffix);
+            target.with_file_name(filename)
+        };
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let lock = options.open(sibling(".lock"))?;
+        lock.lock()
+            .context("Could not lock snapshot for publication")?;
+        let stage = sibling(".stage");
+        match std::fs::remove_file(&stage) {
+            Ok(()) => debug!("Removed interrupted snapshot staging file {:?}", stage),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("Could not recover staged snapshot"),
+        }
+        Ok(Self { _lock: lock, stage })
+    }
+}
+
 impl PersistedIndex {
-    const CURRENT_VERSION: u32 = 2;
+    const CURRENT_VERSION: u32 = 3;
+    const MAGIC: &'static [u8] = b"NARSILIDX";
 
     pub fn new(repo_root: PathBuf) -> Self {
         let now = SystemTime::now()
@@ -59,7 +134,17 @@ impl PersistedIndex {
     /// Load index from disk
     pub fn load(path: &Path) -> Result<Self> {
         let data = std::fs::read(path).context("Failed to read index file")?;
-        let index: Self = postcard::from_bytes(&data).context("Failed to deserialize index")?;
+        let encoded = data
+            .strip_prefix(Self::MAGIC)
+            .context("Unrecognized index snapshot format")?;
+        let (digest, payload) = encoded
+            .split_at_checked(32)
+            .context("Truncated index snapshot")?;
+        anyhow::ensure!(
+            digest == &Sha256::digest(payload)[..],
+            "Index snapshot checksum mismatch"
+        );
+        let index: Self = postcard::from_bytes(payload).context("Failed to deserialize index")?;
 
         if index.version != Self::CURRENT_VERSION {
             return Err(anyhow::anyhow!(
@@ -76,10 +161,33 @@ impl PersistedIndex {
     pub fn save(&self, path: &Path) -> Result<()> {
         let data = postcard::to_stdvec(self).context("Failed to serialize index")?;
 
-        // Write to temp file then rename for atomicity
-        let temp_path = path.with_extension("tmp");
-        std::fs::write(&temp_path, &data).context("Failed to write temp index")?;
-        std::fs::rename(&temp_path, path).context("Failed to rename index file")?;
+        use std::io::Write;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let publication = SnapshotPublication::begin(path)?;
+        let mut staged = tempfile::Builder::new()
+            .prefix(
+                publication
+                    .stage
+                    .file_name()
+                    .context("Invalid staging path")?,
+            )
+            .rand_bytes(0)
+            .tempfile_in(parent)?;
+        staged.write_all(Self::MAGIC)?;
+        staged.write_all(&Sha256::digest(&data))?;
+        staged
+            .write_all(&data)
+            .context("Failed to write staged index")?;
+        staged
+            .as_file()
+            .sync_all()
+            .context("Failed to sync staged index")?;
+        staged.persist(path).context("Failed to publish index")?;
+        #[cfg(unix)]
+        std::fs::File::open(parent)?.sync_all()?;
 
         Ok(())
     }
@@ -118,6 +226,8 @@ impl PersistedIndex {
                     .as_secs(),
                 size: metadata.len(),
                 symbols,
+                document: None,
+                call_nodes: None,
             },
         );
 
@@ -160,48 +270,177 @@ fn hash_file(path: &Path) -> Result<String> {
 /// Index storage manager
 pub struct IndexStore {
     index_dir: PathBuf,
+    project_dirs: HashMap<PathBuf, PathBuf>,
 }
 
 impl IndexStore {
     pub fn new(index_dir: PathBuf) -> Result<Self> {
+        Self::for_projects(index_dir, HashMap::new())
+    }
+
+    pub(crate) fn for_projects(
+        index_dir: PathBuf,
+        project_dirs: HashMap<PathBuf, PathBuf>,
+    ) -> Result<Self> {
         std::fs::create_dir_all(&index_dir)?;
-        Ok(Self { index_dir })
+        Ok(Self {
+            index_dir,
+            project_dirs,
+        })
+    }
+
+    pub(crate) fn resolve_directories(
+        directories: HashMap<PathBuf, PathBuf>,
+    ) -> Result<HashMap<PathBuf, PathBuf>> {
+        let mut resolved = HashMap::new();
+        for (root, directory) in directories {
+            std::fs::create_dir_all(&directory)?;
+            let key = canonicalize_repository(&root)?;
+            let cache = canonicalize_repository(&directory)?;
+            if let Some(previous) = resolved.insert(key, cache.clone()) {
+                anyhow::ensure!(
+                    previous == cache,
+                    "Conflicting snapshot locations for {}",
+                    root.display()
+                );
+            }
+        }
+        Ok(resolved)
     }
 
     /// Get the index file path for a repository
     pub fn index_path(&self, repo_root: &Path) -> PathBuf {
-        let hash = {
-            let mut hasher = Sha256::new();
-            hasher.update(repo_root.to_string_lossy().as_bytes());
-            format!("{:x}", hasher.finalize())
+        let canonical = canonicalize_repository(repo_root)
+            .unwrap_or_else(|_| normalize_repository_path(repo_root.to_owned()));
+        let directory = self.project_dirs.get(&canonical).unwrap_or(&self.index_dir);
+        Self::slot(directory, &canonical)
+    }
+
+    fn slot(directory: &Path, root: &Path) -> PathBuf {
+        let hash = format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes()));
+        directory.join(format!("{}.idx", &hash[..16]))
+    }
+
+    fn read_slot(slot: &Path, root: &Path) -> Result<Option<PersistedIndex>> {
+        let _publication = SnapshotPublication::begin(slot)?;
+        if !slot.exists() {
+            return Ok(None);
+        }
+        Self::validate_slot(slot, root).map(Some)
+    }
+
+    fn validate_slot(slot: &Path, root: &Path) -> Result<PersistedIndex> {
+        let mut index = PersistedIndex::load(slot)?;
+        let source = index.repo_root.clone();
+        anyhow::ensure!(
+            canonicalize_repository(&source)? == root,
+            "Snapshot belongs to a different project"
+        );
+        if source == root {
+            anyhow::ensure!(
+                index
+                    .files
+                    .iter()
+                    .all(|(path, file)| path == &file.path && path.starts_with(root)),
+                "Snapshot contains unexpected project paths"
+            );
+        } else {
+            let mut files = HashMap::with_capacity(index.files.len());
+            for (key, mut file) in index.files {
+                anyhow::ensure!(
+                    key == file.path,
+                    "Snapshot contains inconsistent file paths"
+                );
+                file.path = root.join(key.strip_prefix(&source)?);
+                files.insert(file.path.clone(), file);
+            }
+            index.repo_root = root.to_owned();
+            index.files = files;
+        }
+        Ok(index)
+    }
+
+    /// Read the current snapshot and recover a previous Windows extended-path slot.
+    #[must_use]
+    pub fn load(&self, repo_root: &Path) -> Option<PersistedIndex> {
+        let root = canonicalize_repository(repo_root).ok()?;
+        let path = self.index_path(&root);
+        let current = match Self::read_slot(&path, &root) {
+            Ok(index) => index,
+            Err(error) => {
+                warn!("Cannot load index {}: {error:#}", path.display());
+                None
+            }
         };
-        self.index_dir.join(format!("{}.idx", &hash[..16]))
+        #[cfg(windows)]
+        if let Err(error) = self.recover_windows_slot(&path, &root, current.is_some()) {
+            warn!(
+                "Cannot recover Windows snapshot for {}: {error:#}",
+                root.display()
+            );
+        } else if current.is_none() && path.exists() {
+            return Self::read_slot(&path, &root).ok().flatten();
+        }
+        current
+    }
+
+    // Older clients hashed the verbatim GetFinalPathNameByHandle path. Only
+    // touch that exact slot, and only after verifying the embedded root.
+    #[cfg(windows)]
+    fn recover_windows_slot(&self, current: &Path, root: &Path, have_current: bool) -> Result<()> {
+        let legacy = Self::slot(
+            current.parent().context("Missing snapshot directory")?,
+            &root.canonicalize()?,
+        );
+        if legacy == current || !legacy.exists() {
+            return Ok(());
+        }
+        let _publication = SnapshotPublication::begin(&legacy)?;
+        if !legacy.exists() {
+            return Ok(());
+        }
+        if let Ok(index) = Self::validate_slot(&legacy, root) {
+            if !have_current {
+                index.save(current)?;
+            }
+        } else if have_current {
+            // Version 2 did not persist search documents or a checksum. The
+            // existing canonical slot has already been rebuilt from source.
+            let bytes = std::fs::read(&legacy)?;
+            let Ok(((2, _, _, original), _)) =
+                postcard::take_from_bytes::<(u32, u64, u64, PathBuf)>(&bytes)
+            else {
+                return Ok(());
+            };
+            if canonicalize_repository(&original)? != root {
+                return Ok(());
+            }
+        } else {
+            return Ok(());
+        }
+        std::fs::remove_file(&legacy)?;
+        Ok(())
     }
 
     /// Load or create index for a repository
     pub fn load_or_create(&self, repo_root: &Path) -> Result<PersistedIndex> {
-        let index_path = self.index_path(repo_root);
-
-        if index_path.exists() {
-            match PersistedIndex::load(&index_path) {
-                Ok(index) => {
-                    info!("Loaded existing index from {:?}", index_path);
-                    return Ok(index);
-                }
-                Err(e) => {
-                    warn!("Failed to load index, creating new: {}", e);
-                }
-            }
-        }
-
-        info!("Creating new index for {:?}", repo_root);
-        Ok(PersistedIndex::new(repo_root.to_path_buf()))
+        Ok(self
+            .load(repo_root)
+            .unwrap_or_else(|| PersistedIndex::new(repo_root.to_path_buf())))
     }
 
     /// Save index for a repository
     pub fn save(&self, index: &PersistedIndex) -> Result<()> {
         let index_path = self.index_path(&index.repo_root);
         index.save(&index_path)?;
+        #[cfg(windows)]
+        if let Err(error) = self.recover_windows_slot(
+            &index_path,
+            &canonicalize_repository(&index.repo_root)?,
+            true,
+        ) {
+            warn!("Could not retire old Windows index: {error:#}");
+        }
         info!("Saved index to {:?}", index_path);
         Ok(())
     }
@@ -210,337 +449,25 @@ impl IndexStore {
     pub fn list_cached(&self) -> Result<Vec<PathBuf>> {
         let mut repos = Vec::new();
 
-        for entry in std::fs::read_dir(&self.index_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-
-            if path.extension().map(|e| e == "idx").unwrap_or(false) {
-                if let Ok(index) = PersistedIndex::load(&path) {
-                    repos.push(index.repo_root);
+        let directories: std::collections::HashSet<_> = std::iter::once(&self.index_dir)
+            .chain(self.project_dirs.values())
+            .collect();
+        for directory in directories {
+            for entry in std::fs::read_dir(directory)? {
+                let path = entry?.path();
+                if path.extension().is_some_and(|extension| extension == "idx") {
+                    if let Ok(index) = PersistedIndex::load(&path) {
+                        repos.push(index.repo_root);
+                    }
                 }
             }
         }
-
         Ok(repos)
     }
 }
 
-/// File watcher for incremental updates (legacy, sync-based polling)
-#[cfg(feature = "native")]
-pub struct FileWatcher {
-    watcher: PollWatcher,
-    rx: std::sync::mpsc::Receiver<Result<Event, notify::Error>>,
-    watched_paths: Vec<PathBuf>,
-}
-
-#[cfg(feature = "native")]
-impl FileWatcher {
-    pub fn new() -> Result<Self> {
-        let (tx, rx) = std::sync::mpsc::channel();
-
-        let watcher = PollWatcher::new(
-            move |res| {
-                let _ = tx.send(res);
-            },
-            Config::default().with_poll_interval(Duration::from_millis(500)),
-        )?;
-
-        Ok(Self {
-            watcher,
-            rx,
-            watched_paths: Vec::new(),
-        })
-    }
-
-    /// Start watching a directory
-    pub fn watch(&mut self, path: &Path) -> Result<()> {
-        watch_allowed_roots(&mut self.watcher, path)?;
-        self.watched_paths.push(path.to_path_buf());
-        info!("Watching for changes: {:?}", path);
-        Ok(())
-    }
-
-    /// Stop watching a directory
-    pub fn unwatch(&mut self, path: &Path) -> Result<()> {
-        self.watcher.unwatch(path)?;
-        self.watched_paths.retain(|p| p != path);
-        Ok(())
-    }
-
-    /// Poll for file changes (non-blocking)
-    pub fn poll_changes(&self) -> Vec<FileChange> {
-        let mut changes = Vec::new();
-
-        while let Ok(result) = self.rx.try_recv() {
-            if let Ok(event) = result {
-                for path in event.paths {
-                    let change_type = match event.kind {
-                        EventKind::Create(_) => ChangeType::Created,
-                        EventKind::Modify(_) => ChangeType::Modified,
-                        EventKind::Remove(_) => ChangeType::Deleted,
-                        _ => continue,
-                    };
-
-                    changes.extend(source_changes_for_path(&path, change_type));
-                }
-            }
-        }
-
-        // Deduplicate
-        changes.sort_by(|a, b| a.path.cmp(&b.path));
-        changes.dedup_by(|a, b| a.path == b.path);
-
-        filter_watch_changes(changes)
-    }
-
-    /// Block until changes occur
-    pub fn wait_for_changes(&self, timeout: Duration) -> Vec<FileChange> {
-        let mut changes = Vec::new();
-
-        if let Ok(Ok(event)) = self.rx.recv_timeout(timeout) {
-            for path in event.paths {
-                let change_type = match event.kind {
-                    EventKind::Create(_) => ChangeType::Created,
-                    EventKind::Modify(_) => ChangeType::Modified,
-                    EventKind::Remove(_) => ChangeType::Deleted,
-                    _ => continue,
-                };
-
-                changes.extend(source_changes_for_path(&path, change_type));
-            }
-        }
-
-        // Drain any additional events
-        changes.extend(self.poll_changes());
-
-        filter_watch_changes(changes)
-    }
-}
-
-/// Async file watcher for event-driven incremental updates
-#[cfg(feature = "native")]
-pub struct AsyncFileWatcher {
-    _watcher: PollWatcher,
-    watched_paths: Vec<PathBuf>,
-}
-
-#[cfg(feature = "native")]
-impl AsyncFileWatcher {
-    /// Create a new async file watcher and return a channel receiver for events
-    pub fn new() -> Result<(Self, mpsc::Receiver<Vec<FileChange>>)> {
-        let (tx, rx) = mpsc::channel(100);
-
-        // Create a channel for the notify watcher
-        let (notify_tx, mut notify_rx) = mpsc::unbounded_channel();
-
-        let watcher = PollWatcher::new(
-            move |res| {
-                let _ = notify_tx.send(res);
-            },
-            Config::default().with_poll_interval(Duration::from_millis(500)),
-        )?;
-
-        // Spawn a task to process notify events and send batched changes
-        tokio::spawn(async move {
-            let mut debounce_buffer: HashMap<PathBuf, FileChange> = HashMap::new();
-            let debounce_duration = Duration::from_millis(300);
-            let mut debounce_timer = tokio::time::interval(debounce_duration);
-            debounce_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-            loop {
-                tokio::select! {
-                    // Receive events from notify
-                    Some(result) = notify_rx.recv() => {
-                        if let Ok(event) = result {
-                            for path in event.paths {
-                                let change_type = match event.kind {
-                                    EventKind::Create(_) => ChangeType::Created,
-                                    EventKind::Modify(_) => ChangeType::Modified,
-                                    EventKind::Remove(_) => ChangeType::Deleted,
-                                    _ => continue,
-                                };
-
-                                for change in source_changes_for_path(&path, change_type.clone()) {
-                                    // Add to debounce buffer (overwrites previous events for same file)
-                                    debounce_buffer.insert(change.path.clone(), change);
-                                }
-                            }
-                        }
-                    }
-                    // Debounce timer tick - flush buffered changes
-                    _ = debounce_timer.tick() => {
-                        if !debounce_buffer.is_empty() {
-                            let changes: Vec<FileChange> = debounce_buffer.drain().map(|(_, v)| v).collect();
-                            let changes = filter_watch_changes(changes);
-                            if tx.send(changes).await.is_err() {
-                                // Receiver dropped, exit task
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        });
-
-        Ok((
-            Self {
-                _watcher: watcher,
-                watched_paths: Vec::new(),
-            },
-            rx,
-        ))
-    }
-
-    /// Watch a directory for changes
-    pub fn watch(&mut self, path: &Path) -> Result<()> {
-        watch_allowed_roots(&mut self._watcher, path)?;
-        self.watched_paths.push(path.to_path_buf());
-        info!("Async watching for changes: {:?}", path);
-        Ok(())
-    }
-
-    /// Stop watching a directory
-    pub fn unwatch(&mut self, path: &Path) -> Result<()> {
-        self._watcher.unwatch(path)?;
-        self.watched_paths.retain(|p| p != path);
-        Ok(())
-    }
-
-    /// Get the list of watched paths
-    pub fn watched_paths(&self) -> &[PathBuf] {
-        &self.watched_paths
-    }
-}
-
-/// A detected file change
-#[derive(Debug, Clone)]
-pub struct FileChange {
-    pub path: PathBuf,
-    pub change_type: ChangeType,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum ChangeType {
-    Created,
-    Modified,
-    Deleted,
-}
-
-/// Check if a path is a source file we care about
-fn is_source_file(path: &Path) -> bool {
-    let extensions = [
-        "rs", "py", "js", "jsx", "ts", "tsx", "go", "java", "c", "h", "cpp", "hpp", "cc", "cxx",
-        "hxx", "swift", "v", "vh", "sv", "svh",
-    ];
-
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(|e| extensions.contains(&e))
-        .unwrap_or(false)
-}
-
-/// Watch first-party roots only. Recursive polling of `node_modules` / `.pnpm`
-/// is what bricks `--watch` during a package install.
-fn watch_allowed_roots<W: Watcher>(watcher: &mut W, root: &Path) -> Result<()> {
-    let ignore = IgnoreService::for_repo(root);
-    watcher.watch(root, RecursiveMode::NonRecursive)?;
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return Ok(());
-    };
-    for entry in entries.flatten() {
-        let child = entry.path();
-        if ignore.should_skip_watch(&child) {
-            continue;
-        }
-        if ignore::is_symlink(&child) {
-            continue;
-        }
-        if child.is_dir() {
-            watcher.watch(&child, RecursiveMode::Recursive)?;
-        }
-    }
-    Ok(())
-}
-
-/// Drop ignored paths and apply the watch burst circuit breaker.
-fn filter_watch_changes(changes: Vec<FileChange>) -> Vec<FileChange> {
-    let filtered: Vec<FileChange> = changes
-        .into_iter()
-        .filter(|change| !ignore::path_has_denied_component(&change.path))
-        .filter(|change| {
-            !ignore::is_denied_generated_file(
-                change
-                    .path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(""),
-            )
-        })
-        .filter(|change| !ignore::is_symlink(&change.path))
-        .collect();
-
-    let limit = IndexLimits::from_env().watch_burst_limit;
-    let (kept, dropped) = ignore::apply_watch_burst_limit(filtered, limit);
-    if dropped {
-        warn!(
-            "Watch burst exceeded {} source files; dropping batch (likely a package install). Run reindex if needed.",
-            limit
-        );
-    }
-    kept
-}
-
-/// Convert a notify path into source-file changes.
-///
-/// Some platforms, especially macOS FSEvents and network/container mounts,
-/// can report a directory as modified instead of the exact file. When that
-/// happens, scan the reported directory for source files so watch mode does
-/// not silently miss the change. Denied vendor trees are never expanded.
-fn source_changes_for_path(path: &Path, change_type: ChangeType) -> Vec<FileChange> {
-    if ignore::path_has_denied_component(path) || ignore::is_symlink(path) {
-        return Vec::new();
-    }
-
-    if is_source_file(path) {
-        return vec![FileChange {
-            path: path.to_path_buf(),
-            change_type,
-        }];
-    }
-
-    if change_type == ChangeType::Deleted || !path.is_dir() {
-        return Vec::new();
-    }
-
-    let mut changes = Vec::new();
-    collect_source_files(path, change_type, &mut changes);
-    changes
-}
-
-fn collect_source_files(path: &Path, change_type: ChangeType, changes: &mut Vec<FileChange>) {
-    if ignore::path_has_denied_component(path) || ignore::is_symlink(path) {
-        return;
-    }
-
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return;
-    };
-
-    for entry in entries.flatten() {
-        let entry_path = entry.path();
-        if ignore::path_has_denied_component(&entry_path) || ignore::is_symlink(&entry_path) {
-            continue;
-        }
-        if is_source_file(&entry_path) {
-            changes.push(FileChange {
-                path: entry_path,
-                change_type: change_type.clone(),
-            });
-        } else if entry_path.is_dir() {
-            collect_source_files(&entry_path, change_type.clone(), changes);
-        }
-    }
-}
+mod watch;
+pub use watch::{AsyncFileWatcher, ChangeType, FileChange, FileWatcher};
 
 /// Incremental indexer that combines persistence and watching
 #[cfg(feature = "native")]
@@ -576,7 +503,7 @@ impl IncrementalIndexer {
     where
         F: FnMut(&Path) -> Result<Vec<Symbol>>,
     {
-        let changes = match &self.watcher {
+        let mut changes = match &self.watcher {
             Some(w) => w.poll_changes(),
             None => return Ok(0),
         };
@@ -586,6 +513,12 @@ impl IncrementalIndexer {
         }
 
         let mut index = self.index.write();
+        if changes
+            .iter()
+            .any(|change| change.change_type == ChangeType::Reconcile)
+        {
+            changes = watch::reconcile_files(&index)?;
+        }
         let mut count = 0;
 
         for change in changes {
@@ -602,6 +535,7 @@ impl IncrementalIndexer {
                         }
                     }
                 }
+                ChangeType::Reconcile => continue,
                 ChangeType::Deleted => {
                     debug!("Removing from index: {:?}", change.path);
                     index.remove_file(&change.path);
@@ -658,40 +592,65 @@ impl IncrementalIndexer {
 /// keep it alive.
 pub async fn run_watch_mode(
     engine: Arc<crate::index::CodeIntelEngine>,
-    mut shutdown: tokio::sync::broadcast::Receiver<()>,
+    shutdown: tokio::sync::broadcast::Receiver<()>,
 ) {
     info!("Starting async watch mode background task");
 
-    let (_watcher, mut rx) = match engine.create_async_file_watcher() {
-        Some((w, r)) => (w, r),
-        None => {
-            warn!("Failed to create async file watcher, watch mode disabled");
-            return;
-        }
-    };
+    if let Some(registration) = engine.create_async_file_watcher() {
+        watch_registered(engine, registration, shutdown).await;
+    }
+}
 
+/// Registered watcher and its bounded receiver of coalesced file changes.
+pub type WatchRegistration = (AsyncFileWatcher, mpsc::Receiver<Vec<FileChange>>);
+
+async fn watch_registered(
+    engine: Arc<crate::index::CodeIntelEngine>,
+    (watcher, mut rx): WatchRegistration,
+    mut shutdown: tokio::sync::broadcast::Receiver<()>,
+) {
+    let mut retry_roots = std::collections::BTreeSet::new();
+    let mut retry_at = tokio::time::Instant::now();
+    let mut backoff = Duration::from_secs(1);
     loop {
-        tokio::select! {
-            // Receive batched file change events
-            Some(changes) = rx.recv() => {
-                if !changes.is_empty() {
-                    info!("Detected {} file change(s)", changes.len());
-                    match engine.process_file_changes(&changes).await {
-                        Ok(count) => {
-                            if count > 0 {
-                                info!("Re-indexed {} file(s)", count);
-                            }
-                        }
-                        Err(e) => {
-                            warn!("Error processing file changes: {}", e);
-                        }
-                    }
+        let changes = tokio::select! {
+            _ = tokio::time::sleep_until(retry_at), if !retry_roots.is_empty() => {
+                std::mem::take(&mut retry_roots).into_iter().map(|path| FileChange {
+                    path, change_type: ChangeType::Reconcile,
+                }).collect()
+            },
+            batch = rx.recv() => match batch {
+                Some(changes) => changes,
+                None => break,
+            },
+            _ = shutdown.recv() => break,
+        };
+        // The subscription precedes the initial scan. Edits that race that scan
+        // stay queued until the first complete generation is available.
+        while !engine.is_fully_initialized() {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {},
+                _ = shutdown.recv() => return,
+            }
+        }
+        match engine.process_file_changes(&changes).await {
+            Ok(count) => {
+                debug!("Processed {count} watched files");
+                if retry_roots.is_empty() {
+                    backoff = Duration::from_secs(1);
                 }
             }
-            // Handle shutdown signal (or all senders dropped)
-            _ = shutdown.recv() => {
-                info!("Watch mode shutting down");
-                break;
+            Err(error) => {
+                warn!("Failed to refresh watched files, scheduling reconciliation: {error}");
+                if retry_roots.is_empty() {
+                    retry_at = tokio::time::Instant::now() + backoff;
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                }
+                for root in watcher.watched_paths() {
+                    if changes.iter().any(|change| change.path.starts_with(root)) {
+                        retry_roots.insert(root.clone());
+                    }
+                }
             }
         }
     }
@@ -712,10 +671,46 @@ pub fn spawn_watch_mode(
     engine: Arc<crate::index::CodeIntelEngine>,
 ) -> tokio::sync::broadcast::Sender<()> {
     let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
-    tokio::spawn(async move {
-        run_watch_mode(engine, shutdown_rx).await;
-    });
+    if let Some(registration) = engine.create_async_file_watcher() {
+        tokio::spawn(watch_registered(engine, registration, shutdown_rx));
+    }
     shutdown_tx
+}
+
+/// Start watching every configured project before advertising live updates.
+///
+/// # Errors
+/// Returns the failed project or backend error when registration is incomplete.
+/// Any subscriptions installed by this attempt are released.
+///
+/// # Examples
+/// ```no_run
+/// # async fn watch(engine: std::sync::Arc<narsil_mcp::index::CodeIntelEngine>) -> anyhow::Result<()> {
+/// let shutdown = narsil_mcp::persist::try_spawn_watch_mode(engine)?;
+/// drop(shutdown);
+/// # Ok(())
+/// # }
+/// ```
+pub fn try_spawn_watch_mode(
+    engine: Arc<crate::index::CodeIntelEngine>,
+) -> Result<tokio::sync::broadcast::Sender<()>> {
+    let subscription = prepare_watch_mode(Arc::clone(&engine))?;
+    engine.enable_watch();
+    Ok(subscription)
+}
+
+/// Subscribe before validating a late attachment. The owner advertises watch
+/// support only after both registration and reconciliation succeed.
+///
+/// # Errors
+/// Returns the backend error if any project cannot be watched.
+pub fn prepare_watch_mode(
+    engine: Arc<crate::index::CodeIntelEngine>,
+) -> Result<tokio::sync::broadcast::Sender<()>> {
+    let registration = engine.register_async_file_watcher()?;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
+    tokio::spawn(watch_registered(engine, registration, shutdown_rx));
+    Ok(shutdown_tx)
 }
 
 #[cfg(test)]
@@ -739,55 +734,43 @@ mod tests {
     }
 
     #[test]
-    fn test_is_source_file() {
-        assert!(is_source_file(Path::new("foo.rs")));
-        assert!(is_source_file(Path::new("bar.py")));
-        assert!(is_source_file(Path::new("src/index.ts")));
-        assert!(!is_source_file(Path::new("README.md")));
-        assert!(!is_source_file(Path::new("data.json")));
+    fn interrupted_snapshot_staging_is_reclaimed_without_touching_other_files() {
+        let cache = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let store = IndexStore::new(cache.path().to_path_buf()).unwrap();
+        let root = repo.path().canonicalize().unwrap();
+        let index = PersistedIndex::new(root.clone());
+        store.save(&index).unwrap();
+        let target = store.index_path(&root);
+        let staged = target.with_extension("idx.stage");
+        std::fs::write(&staged, b"unfinished").unwrap();
+        let unrelated = cache.path().join("other.idx.stage");
+        std::fs::write(&unrelated, b"other project").unwrap();
+        assert!(store.load(&root).is_some());
+        assert!(!staged.exists());
+        assert_eq!(std::fs::read(unrelated).unwrap(), b"other project");
     }
 
     #[test]
-    fn test_collect_source_files_skips_node_modules() {
-        let dir = tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("src")).unwrap();
-        std::fs::create_dir_all(dir.path().join("node_modules/lodash")).unwrap();
-        std::fs::write(dir.path().join("src/main.ts"), "export const x = 1;").unwrap();
-        std::fs::write(
-            dir.path().join("node_modules/lodash/index.js"),
-            "module.exports = {};",
-        )
-        .unwrap();
-
-        let changes = source_changes_for_path(dir.path(), ChangeType::Modified);
-        assert!(
-            changes.iter().any(|c| c.path.ends_with("main.ts")),
-            "first-party source should be collected: {:?}",
-            changes
-        );
-        assert!(
-            changes
-                .iter()
-                .all(|c| !c.path.to_string_lossy().contains("node_modules")),
-            "vendor files must not be collected: {:?}",
-            changes
-        );
-
-        let vendor =
-            source_changes_for_path(&dir.path().join("node_modules"), ChangeType::Modified);
-        assert!(vendor.is_empty(), "direct vendor events must be dropped");
-    }
-
-    #[test]
-    fn test_filter_watch_changes_drops_bursts() {
-        let changes: Vec<FileChange> = (0..300)
-            .map(|i| FileChange {
-                path: PathBuf::from(format!("src/f{i}.rs")),
-                change_type: ChangeType::Modified,
-            })
-            .collect();
-        let filtered = filter_watch_changes(changes);
-        assert!(filtered.is_empty());
+    fn simultaneous_snapshot_writes_publish_a_complete_generation() {
+        let cache = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let target = cache.path().join("one.idx");
+        let barrier = std::sync::Barrier::new(6);
+        std::thread::scope(|scope| {
+            for generation in 1..=6 {
+                let (barrier, target, root) = (&barrier, &target, repo.path().to_owned());
+                scope.spawn(move || {
+                    let mut index = PersistedIndex::new(root);
+                    index.updated_at = generation;
+                    barrier.wait();
+                    index.save(target).unwrap();
+                });
+            }
+        });
+        let snapshot = PersistedIndex::load(&target).unwrap();
+        assert!((1..=6).contains(&snapshot.updated_at));
+        assert!(!target.with_extension("idx.stage").exists());
     }
 
     #[test]

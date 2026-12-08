@@ -87,27 +87,17 @@ test_windows_detection() {
 test_binary_urls() {
     section "Testing binary download URLs"
 
-    # Check for Windows .exe download
-    if grep -q "narsil-mcp-windows-x86_64.exe" "$SCRIPT_DIR/install.sh"; then
-        pass "Bash script downloads Windows .exe"
+    if bash "$SCRIPT_DIR/scripts/test-installer.sh"; then
+        pass "Bash installer selects and verifies the release archives"
     else
-        fail "Bash script doesn't download Windows .exe"
+        fail "Bash release archive tests failed"
         return 1
     fi
 
-    # Check for tar.gz download for Unix
-    if grep -q "tar.gz" "$SCRIPT_DIR/install.sh"; then
-        pass "Bash script downloads tar.gz for Unix"
+    if grep -Fq "narsil-mcp-v\$versionNumber-windows-\$Architecture.zip" "$SCRIPT_DIR/install.ps1"; then
+        pass "PowerShell installer requests the versioned Windows zip"
     else
-        fail "Bash script doesn't download tar.gz for Unix"
-        return 1
-    fi
-
-    # Check PowerShell downloads .exe
-    if grep -q "narsil-mcp-windows.*\.exe" "$SCRIPT_DIR/install.ps1"; then
-        pass "PowerShell script downloads .exe"
-    else
-        fail "PowerShell script doesn't download .exe"
+        fail "PowerShell installer does not request the versioned Windows zip"
         return 1
     fi
 }
@@ -235,8 +225,6 @@ main() {
     if [ $FAILED -gt 0 ]; then
         echo -e "${RED}Failed: $FAILED${NC}"
         echo ""
-        echo -e "${YELLOW}Note: Some tests may fail on non-Windows systems.${NC}"
-        echo -e "${YELLOW}This is expected as long as core functionality tests pass.${NC}"
         exit 1
     else
         echo -e "${GREEN}✨ All tests passed!${NC}"

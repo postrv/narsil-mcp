@@ -39,11 +39,7 @@ detect_platform() {
             os="windows"
             IS_WINDOWS=true
             BINARY_NAME="narsil-mcp.exe"
-            INSTALL_DIR="${LOCALAPPDATA}/Programs/narsil-mcp"
-            # Fallback if LOCALAPPDATA not set
-            if [ -z "$INSTALL_DIR" ] || [ "$INSTALL_DIR" = "/Programs/narsil-mcp" ]; then
-                INSTALL_DIR="${HOME}/AppData/Local/Programs/narsil-mcp"
-            fi
+            INSTALL_DIR="${LOCALAPPDATA:-${HOME}/AppData/Local}/Programs/narsil-mcp"
             ;;
         *)
             echo -e "${RED}Error: Unsupported operating system: $os${NC}"
@@ -67,62 +63,67 @@ detect_platform() {
             ;;
     esac
 
-    echo "${os}-${arch}"
+    platform="${os}-${arch}"
 }
 
 # Get latest release version
 get_latest_version() {
-    curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null | \
-        sed -nE 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' || echo ""
+    local releases="https://github.com/${REPO}/releases" redirect tag
+    redirect=$(curl -fsSI -o /dev/null -w '%{redirect_url}' "$releases/latest") || return 0
+    [[ $redirect == "$releases/tag/"* ]] || return 0
+    tag=${redirect#"$releases/tag/"}
+    if [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)*)?(\+[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)*)?$ ]]; then
+        printf '%s\n' "$tag"
+    fi
 }
 
 # Download and install
-install_binary() {
-    local platform="$1"
-    local version="$2"
-    local tmpdir
+install_binary() (
+    local target="$1" version="$2" extension="tar.gz"
+    local tmpdir archive url expected actual reported
+    if [ "$IS_WINDOWS" = true ]; then extension="zip"; fi
+    archive="narsil-mcp-${version}-${target}.${extension}"
+    url="https://github.com/${REPO}/releases/download/${version}/${archive}"
 
-    tmpdir=$(mktemp -d)
-    trap 'rm -rf "$tmpdir"' EXIT
-
-    echo -e "${BLUE}Downloading narsil-mcp ${version} for ${platform}...${NC}"
-
-    if [ "$IS_WINDOWS" = true ]; then
-        # Windows: download .zip
-        local artifact_name="narsil-mcp-${version}-windows-x86_64.zip"
-        local download_url="https://github.com/${REPO}/releases/download/${version}/${artifact_name}"
-
-        if ! curl -fsSL "$download_url" -o "$tmpdir/${artifact_name}" 2>/dev/null; then
-            echo -e "${YELLOW}Pre-built binary not available. Building from source...${NC}"
-            install_from_source
-            return
-        fi
-
-        echo -e "${BLUE}Extracting...${NC}"
-        unzip -q "$tmpdir/${artifact_name}" -d "$tmpdir"
-    else
-        # Unix: download and extract tar.gz
-        local download_url="https://github.com/${REPO}/releases/download/${version}/narsil-mcp-${version}-${platform}.tar.gz"
-
-        if ! curl -fsSL "$download_url" -o "$tmpdir/narsil-mcp.tar.gz" 2>/dev/null; then
-            echo -e "${YELLOW}Pre-built binary not available. Building from source...${NC}"
-            install_from_source
-            return
-        fi
-
-        echo -e "${BLUE}Extracting...${NC}"
-        tar -xzf "$tmpdir/narsil-mcp.tar.gz" -C "$tmpdir"
+    mkdir -p "$INSTALL_DIR" || return 1
+    tmpdir=$(mktemp -d "$INSTALL_DIR/.narsil-install.XXXXXXXX") || return 1
+    trap 'rm -rf -- "$tmpdir"' EXIT
+    echo -e "${BLUE}Downloading narsil-mcp ${version} for ${target}...${NC}"
+    if ! curl -fsSL "$url" -o "$tmpdir/archive" 2>/dev/null; then
+        echo -e "${YELLOW}Pre-built binary not available. Building from source...${NC}"
+        install_from_source "" "$version"
+        return
     fi
 
-    # Create install directory if needed
-    mkdir -p "$INSTALL_DIR"
+    curl -fsSL "$url.sha256" -o "$tmpdir/checksum" || return 1
+    IFS=$' \t\r' read -r expected _ < "$tmpdir/checksum" || [ -n "$expected" ] || return 1
+    expected=$(printf '%s' "$expected" | tr 'A-F' 'a-f')
+    if command -v sha256sum >/dev/null; then
+        actual=$(sha256sum < "$tmpdir/archive") || return 1
+    else
+        actual=$(shasum -a 256 < "$tmpdir/archive") || return 1
+    fi
+    if [[ ! $expected =~ ^[a-fA-F0-9]{64}$ || ${actual%% *} != "$expected" ]]; then
+        echo 'Release archive checksum mismatch' >&2
+        return 1
+    fi
 
-    # Install binary
-    mv "$tmpdir/${BINARY_NAME}" "$INSTALL_DIR/"
-    chmod +x "$INSTALL_DIR/${BINARY_NAME}"
+    if [ "$IS_WINDOWS" = true ]; then
+        unzip -p "$tmpdir/archive" "$BINARY_NAME" > "$tmpdir/$BINARY_NAME" || return 1
+    else
+        tar -xzOf "$tmpdir/archive" "$BINARY_NAME" > "$tmpdir/$BINARY_NAME" || return 1
+    fi
+    chmod +x "$tmpdir/$BINARY_NAME" || return 1
+    reported=$("$tmpdir/$BINARY_NAME" --version) || return 1
+    reported=${reported%$'\r'}
+    if [ "$reported" != "narsil-mcp ${version#v}" ]; then
+        echo "Unexpected executable version: $reported" >&2
+        return 1
+    fi
+    mv -f -- "$tmpdir/$BINARY_NAME" "$INSTALL_DIR/$BINARY_NAME" || return 1
 
     echo -e "${GREEN}Installed narsil-mcp to ${INSTALL_DIR}/${NC}"
-}
+)
 
 # Check for C compiler on Windows
 check_windows_compiler() {
@@ -150,8 +151,9 @@ check_windows_compiler() {
 }
 
 # Install from source using cargo
-install_from_source() {
-    local features="${1:-}"
+install_from_source() (
+    local features="${1:-}" version="${2:-}" staging candidate reported
+    local cargo_args=(install narsil-mcp --locked)
     echo -e "${BLUE}Installing from source...${NC}"
 
     if ! command -v cargo &> /dev/null; then
@@ -165,24 +167,35 @@ install_from_source() {
     check_windows_compiler
 
     echo -e "${BLUE}Building narsil-mcp (this may take a few minutes)...${NC}"
-    if [ -n "$features" ]; then
-        echo -e "${BLUE}Features: ${features}${NC}"
-        cargo install --git "https://github.com/${REPO}" --locked --features "$features"
-    else
-        cargo install --git "https://github.com/${REPO}" --locked
+    mkdir -p "$INSTALL_DIR" || return 1
+    staging=$(mktemp -d "$INSTALL_DIR/.narsil-build.XXXXXXXX") || return 1
+    trap 'rm -rf -- "$staging"' EXIT
+    cargo_args+=(--root "$staging")
+    if [ -n "$version" ]; then cargo_args+=(--version "=${version#v}"); fi
+    if [ -n "$features" ]; then cargo_args+=(--features "$features"); fi
+    cargo "${cargo_args[@]}" || return 1
+    candidate="$staging/bin/$BINARY_NAME"
+    reported=$("$candidate" --version) || return 1
+    reported=${reported%$'\r'}
+    if [ -n "$version" ] && [ "$reported" != "narsil-mcp ${version#v}" ]; then
+        echo "Unexpected executable version: $reported" >&2
+        return 1
     fi
-
-    echo -e "${GREEN}Installed narsil-mcp via cargo${NC}"
-}
+    mv -f -- "$candidate" "$INSTALL_DIR/$BINARY_NAME" || return 1
+    echo -e "${GREEN}Installed ${reported} to ${INSTALL_DIR}${NC}"
+)
 
 # Ask about features
 ask_features() {
-    echo ""
-    echo -e "${BLUE}Would you like to include the visualization frontend?${NC}"
-    echo "  1) No  - MCP server only (smaller binary, ~30MB)"
-    echo "  2) Yes - Include web visualization UI (~31MB)"
-    echo ""
-    read -rp "Choice [1]: " choice
+    {
+        echo ""
+        echo -e "${BLUE}Would you like to include the visualization frontend?${NC}"
+        echo "  1) No  - MCP server only (smaller binary, ~30MB)"
+        echo "  2) Yes - Include web visualization UI (~31MB)"
+        echo ""
+    } >&2
+    local choice
+    read -rp "Choice [1]: " choice || choice=""
     case "$choice" in
         2|y|Y|yes|Yes)
             echo "frontend"
@@ -305,7 +318,7 @@ main() {
     echo ""
 
     local platform
-    platform=$(detect_platform)
+    detect_platform
     echo -e "${BLUE}Detected platform: ${platform}${NC}"
 
     local version
@@ -350,4 +363,6 @@ main() {
     echo ""
 }
 
-main "$@"
+if [[ ${BASH_SOURCE[0]:-$0} == "$0" ]]; then
+    main "$@"
+fi

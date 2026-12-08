@@ -5,7 +5,11 @@ A blazingly fast MCP (Model Context Protocol) server for comprehensive code inte
 ## Installation
 
 ```bash
+# npm 12 and later
+npm install -g --allow-scripts=narsil-mcp narsil-mcp
+# npm 10 and 11
 npm install -g narsil-mcp
+narsil-mcp --version
 ```
 
 ## Quick Start with Claude Code
@@ -16,8 +20,8 @@ Create `.mcp.json` in your project root:
 {
   "mcpServers": {
     "narsil-mcp": {
-      "command": "npx",
-      "args": ["narsil-mcp", "--repos", ".", "--git", "--call-graph"]
+      "command": "narsil-mcp",
+      "args": ["--repos", ".", "--git", "--call-graph"]
     }
   }
 }
@@ -43,7 +47,7 @@ Then start Claude Code in your project directory.
 narsil-mcp --repos . --git --call-graph
 
 # Index multiple repositories
-narsil-mcp --repos ~/project1 ~/project2
+narsil-mcp --repos ~/project1 --repos ~/project2
 
 # Enable all features
 narsil-mcp --repos . --git --call-graph --persist --watch

@@ -7,18 +7,29 @@
 //! When compiled with the `frontend` feature, the server also serves
 //! the embedded visualization frontend at the root path.
 
-use anyhow::Result;
+use crate::config::{schema::ToolConfig, ToolFilter};
+use anyhow::{Context, Result};
 use axum::{
-    extract::{DefaultBodyLimit, Query, State},
-    http::StatusCode,
+    extract::{DefaultBodyLimit, Query, Request, State},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
     response::IntoResponse,
     routing::{get, post},
     Json, Router,
 };
+use ring::hmac;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::Arc;
-use tower_http::cors::{Any, CorsLayer};
+use std::{
+    collections::BTreeSet,
+    net::Ipv4Addr,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
+use tokio::net::TcpListener;
+use tower_http::cors::CorsLayer;
 use tracing::info;
 
 use crate::index::CodeIntelEngine;
@@ -29,29 +40,101 @@ const MAX_HTTP_BODY_SIZE: usize = 2 * 1024 * 1024;
 
 // Embedded frontend assets (only when frontend feature is enabled)
 #[cfg(feature = "frontend")]
-use axum::{
-    body::Body,
-    http::{header, Response},
-};
+use axum::{body::Body, http::Response};
 
 #[cfg(feature = "frontend")]
 use rust_embed::Embed;
 
-// `allow_missing` lets `cargo build --features frontend` succeed even when
-// `frontend/dist/` has not been built yet (typical on a fresh clone where
-// the user has not run `cd frontend && npm ci && npm run build`). The
-// build.rs at the crate root prints a `cargo:warning` so the user knows
-// the served UI will return 404 until the dist directory is populated.
 #[cfg(feature = "frontend")]
 #[derive(Embed)]
 #[folder = "frontend/dist"]
-#[allow_missing = true]
 struct FrontendAssets;
+
+/// Tools required by the bundled visualization. Other enabled tools require a bearer token.
+const VISUALIZATION_TOOLS: &[&str] = &[
+    "list_repos",
+    "get_project_structure",
+    "get_file",
+    "find_symbols",
+    "get_index_status",
+    "get_code_graph",
+];
+
+/// HTTP permissions belong to the session that requested the listener.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HttpAccess {
+    dev_origin: bool,
+    enabled: BTreeSet<&'static str>,
+    token_tag: Option<[u8; 32]>,
+}
+
+impl HttpAccess {
+    /// Build the HTTP filter from the requesting session's preset and tool overrides.
+    #[must_use]
+    pub fn new(engine: &CodeIntelEngine, config: ToolConfig, token_tag: Option<[u8; 32]>) -> Self {
+        let mut options = engine.options().clone();
+        options.watch_enabled = engine.watch_enabled();
+        let graph_allowed =
+            config.is_category_enabled("Graph") && config.is_tool_enabled("get_code_graph");
+        let mut enabled: BTreeSet<_> = ToolFilter::new(config, &options, None)
+            .get_enabled_tools()
+            .into_iter()
+            .collect();
+        // get_code_graph is a visualization-specific tool outside the MCP metadata registry.
+        if graph_allowed {
+            enabled.insert("get_code_graph");
+        }
+        Self {
+            enabled,
+            token_tag,
+            dev_origin: false,
+        }
+    }
+
+    /// Allow requests from the Vite development server on loopback port 5173.
+    #[must_use]
+    pub fn with_dev_origin(mut self, enabled: bool) -> Self {
+        self.dev_origin = enabled;
+        self
+    }
+
+    /// A verifier can cross the private owner connection without sharing the bearer secret.
+    #[must_use]
+    pub fn token_tag(token: &str) -> [u8; 32] {
+        let tag = hmac::sign(&Self::tag_key(), token.as_bytes());
+        let mut bytes = [0; 32];
+        bytes.copy_from_slice(tag.as_ref());
+        bytes
+    }
+
+    fn tag_key() -> hmac::Key {
+        hmac::Key::new(hmac::HMAC_SHA256, b"narsil HTTP bearer token v1")
+    }
+
+    fn authenticated(&self, headers: &HeaderMap) -> bool {
+        let Some(expected) = &self.token_tag else {
+            return false;
+        };
+        let Some(token) = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+        else {
+            return false;
+        };
+        hmac::verify(&Self::tag_key(), token.as_bytes(), expected).is_ok()
+    }
+
+    fn allows(&self, tool: &str, authenticated: bool) -> bool {
+        self.enabled.contains(tool) && (authenticated || VISUALIZATION_TOOLS.contains(&tool))
+    }
+}
 
 /// HTTP Server for the visualization frontend
 pub struct HttpServer {
     engine: Arc<CodeIntelEngine>,
-    tool_registry: ToolRegistry,
+    access: HttpAccess,
+    validated: Arc<AtomicBool>,
     port: u16,
 }
 
@@ -60,6 +143,8 @@ pub struct HttpServer {
 pub struct AppState {
     engine: Arc<CodeIntelEngine>,
     tool_registry: Arc<ToolRegistry>,
+    access: HttpAccess,
+    validated: Arc<AtomicBool>,
 }
 
 /// Request body for tool calls
@@ -100,25 +185,94 @@ pub struct ToolInfo {
 impl HttpServer {
     /// Create a new HTTP server
     pub fn new(engine: Arc<CodeIntelEngine>, port: u16) -> Self {
+        let access = HttpAccess::new(&engine, ToolConfig::default(), None);
         Self {
             engine,
-            tool_registry: ToolRegistry::new(),
+            access,
+            validated: Arc::new(AtomicBool::new(true)),
             port,
         }
     }
 
-    /// Run the HTTP server
+    /// Use the requesting editor's tool settings when serving the HTTP API.
+    #[must_use]
+    pub fn with_access(
+        engine: Arc<CodeIntelEngine>,
+        port: u16,
+        access: HttpAccess,
+        validated: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            engine,
+            access,
+            validated,
+            port,
+        }
+    }
+
+    /// Reserve the requested loopback port before acknowledging the HTTP session.
+    ///
+    /// # Errors
+    /// Returns an error if the port cannot be bound.
+    pub async fn bind(&self) -> Result<TcpListener> {
+        Self::bind_local(self.port).await
+    }
+
+    /// Reserve a loopback HTTP port before starting the index.
+    pub async fn bind_local(port: u16) -> Result<TcpListener> {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+            .await
+            .with_context(|| format!("Binding visualization HTTP port {port} on 127.0.0.1"))
+    }
+
+    /// Run the HTTP server.
     pub async fn run(self) -> Result<()> {
+        let listener = self.bind().await?;
+        self.serve(listener).await
+    }
+
+    /// Serve requests on the already reserved loopback listener.
+    pub async fn serve(self, listener: TcpListener) -> Result<()> {
+        self.serve_until(listener, std::future::pending()).await
+    }
+
+    /// Close the listener and keep-alive connections when the last HTTP client detaches.
+    pub async fn serve_until(
+        self,
+        listener: TcpListener,
+        shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Result<()> {
+        let addr = listener.local_addr()?;
+        anyhow::ensure!(addr.ip().is_loopback(), "HTTP requires a loopback listener");
         let state = AppState {
             engine: self.engine,
-            tool_registry: Arc::new(self.tool_registry),
+            tool_registry: Arc::new(ToolRegistry::new()),
+            access: self.access,
+            validated: self.validated,
         };
-
-        // Configure CORS to allow frontend access (needed for development mode)
+        let port_suffix = if addr.port() == 80 {
+            String::new()
+        } else {
+            format!(":{}", addr.port())
+        };
+        let authorities = [
+            format!("localhost{port_suffix}"),
+            format!("127.0.0.1{port_suffix}"),
+        ];
+        let mut origins = vec![
+            HeaderValue::from_str(&format!("http://localhost{port_suffix}"))?,
+            HeaderValue::from_str(&format!("http://127.0.0.1{port_suffix}"))?,
+        ];
+        if state.access.dev_origin {
+            origins.extend([
+                HeaderValue::from_static("http://localhost:5173"),
+                HeaderValue::from_static("http://127.0.0.1:5173"),
+            ]);
+        }
         let cors = CorsLayer::new()
-            .allow_origin(Any)
-            .allow_methods(Any)
-            .allow_headers(Any);
+            .allow_origin(origins.clone())
+            .allow_methods([Method::GET, Method::POST])
+            .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
 
         // Build router with API routes
         let app = Router::new()
@@ -138,19 +292,42 @@ impl HttpServer {
         #[cfg(not(feature = "frontend"))]
         {
             info!("Frontend not embedded - API-only mode");
-            info!("Run frontend separately: cd frontend && npm run dev");
+            info!("For the Vite UI, launch with --http-dev-origin and run npm --prefix frontend run dev");
         }
 
         let app = app
             .layer(cors)
+            // Check actual requests as well as CORS preflights. Enforce Host to
+            // prevent another hostname resolving to the loopback address.
+            .layer(middleware::from_fn(move |request: Request, next: Next| {
+                let valid_host = request
+                    .headers()
+                    .get(header::HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|host| {
+                        authorities
+                            .iter()
+                            .any(|allowed| host.eq_ignore_ascii_case(allowed))
+                    });
+                let valid_origin = request
+                    .headers()
+                    .get(header::ORIGIN)
+                    .is_none_or(|origin| origins.contains(origin));
+                async move {
+                    if valid_host && valid_origin {
+                        next.run(request).await
+                    } else {
+                        StatusCode::FORBIDDEN.into_response()
+                    }
+                }
+            }))
             .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_SIZE))
             .with_state(state);
 
-        let addr = format!("0.0.0.0:{}", self.port);
-        info!("HTTP server starting on http://{}", addr);
-
-        let listener = tokio::net::TcpListener::bind(&addr).await?;
-        axum::serve(listener, app).await?;
+        info!(%addr, "Serving visualization on the loopback listener");
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown)
+            .await?;
 
         Ok(())
     }
@@ -165,11 +342,13 @@ async fn health_check() -> impl IntoResponse {
 }
 
 /// List available tools
-async fn list_tools(State(state): State<AppState>) -> impl IntoResponse {
+async fn list_tools(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    let authenticated = state.access.authenticated(&headers);
     let tools: Vec<ToolInfo> = state
         .tool_registry
         .tool_names()
         .iter()
+        .filter(|name| state.access.allows(name, authenticated))
         .map(|name| ToolInfo {
             name: name.to_string(),
         })
@@ -181,8 +360,36 @@ async fn list_tools(State(state): State<AppState>) -> impl IntoResponse {
 /// Call a tool
 async fn call_tool(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(request): Json<ToolCallRequest>,
 ) -> impl IntoResponse {
+    if !state
+        .access
+        .allows(&request.tool, state.access.authenticated(&headers))
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ToolCallResponse {
+                success: false,
+                result: None,
+                error: Some("Tool unavailable for this HTTP session".into()),
+            }),
+        );
+    }
+    if !matches!(
+        request.tool.as_str(),
+        "list_repos" | "get_index_status" | "get_metrics" | "get_incremental_status" | "reindex"
+    ) && (!state.validated.load(Ordering::Acquire) || !state.engine.is_fully_initialized())
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ToolCallResponse {
+                success: false,
+                result: None,
+                error: Some("Checking the project index. Retry shortly.".into()),
+            }),
+        );
+    }
     let result = state
         .tool_registry
         .dispatch(&request.tool, &state.engine, request.args)
@@ -330,6 +537,18 @@ async fn get_graph(
     State(state): State<AppState>,
     Query(query): Query<GraphQuery>,
 ) -> impl IntoResponse {
+    if !state.access.allows("get_code_graph", false) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"success": false, "error": "Visualization tool is disabled"})),
+        );
+    }
+    if !state.validated.load(Ordering::Acquire) || !state.engine.is_fully_initialized() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"success": false, "error":"Checking the project index. Retry shortly."})),
+        );
+    }
     // Clamp bounds to prevent excessive resource usage
     let depth = query.depth.min(20);
     let max_nodes = query.max_nodes.map(|n| n.min(5000));
@@ -420,54 +639,31 @@ mod tests {
         assert!(!json.contains("result"));
     }
 
-    /// Test that HTTP server can be configured with custom port
-    #[test]
-    fn test_http_server_port_configuration() {
-        // Verify port configuration works
-        let port: u16 = 8080;
-        assert!(port > 0 && port < 65535);
-
-        // Default port should be 3000
-        let default_port: u16 = 3000;
-        assert_eq!(default_port, 3000);
+    #[tokio::test]
+    async fn automatic_port_binds_only_to_loopback() -> Result<()> {
+        let listener = HttpServer::bind_local(0).await?;
+        let address = listener.local_addr()?;
+        assert!(address.ip().is_loopback());
+        assert_ne!(address.port(), 0);
+        Ok(())
     }
 
-    /// Test that concurrent operation is properly structured
-    ///
-    /// This test documents the expected behavior when --http is enabled:
-    /// 1. HTTP server runs in a background tokio::spawn task
-    /// 2. MCP server runs on stdio in the main task
-    /// 3. Both can operate concurrently
     #[test]
-    fn test_concurrent_operation_pattern() {
-        // The pattern in main.rs should be:
-        //
-        // if server_args.http {
-        //     tokio::spawn(async move {
-        //         http_server.run().await  // Runs in background
-        //     });
-        // }
-        // mcp_server.run().await  // Always runs in main task
-        //
-        // This test verifies the conceptual model is correct.
-        // The actual integration test would require a full runtime.
-
-        // Verify the spawn pattern allows both to run
-        let http_enabled = true;
-        let mcp_always_runs = true;
-
-        // When HTTP is enabled, both should run
-        if http_enabled {
-            assert!(
-                mcp_always_runs,
-                "MCP server must always run when HTTP is enabled"
-            );
-        } else {
-            assert!(
-                mcp_always_runs,
-                "MCP server must run even when HTTP is disabled"
-            );
-        }
+    fn additional_enabled_tools_require_the_configured_bearer() {
+        let access = HttpAccess {
+            dev_origin: false,
+            enabled: BTreeSet::from(["reindex", "list_repos"]),
+            token_tag: Some(HttpAccess::token_tag("fixture-secret")),
+        };
+        let mut headers = HeaderMap::new();
+        assert!(access.allows("list_repos", access.authenticated(&headers)));
+        assert!(!access.allows("reindex", access.authenticated(&headers)));
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer fixture-secret"),
+        );
+        assert!(access.allows("reindex", access.authenticated(&headers)));
+        assert!(!access.allows("get_file", access.authenticated(&headers)));
     }
 
     /// Test graph query default deserialization
