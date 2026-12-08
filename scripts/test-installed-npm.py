@@ -14,11 +14,14 @@ import threading
 import zipfile
 
 
-def test_install(binary, npm_cli):
+def test_install(binary, npm_cli, expected_major):
     package = Path(__file__).resolve().parents[1] / "npm"
     version = json.loads((package / "package.json").read_text())["version"]
     npm = ["node", str(npm_cli)]
-    major = int(subprocess.check_output([*npm, "--version"], text=True).split(".")[0])
+    npm_version = subprocess.check_output([*npm, "--version"], text=True).strip()
+    major = int(npm_version.split(".", 1)[0])
+    if expected_major is not None and major != expected_major:
+        raise RuntimeError(f"Expected npm {expected_major}, got {npm_version} ({npm_cli})")
     platform, arch = json.loads(subprocess.check_output(
         ["node", "-p", "JSON.stringify([process.platform,process.arch])"], text=True))
     target = {"darwin": "macos", "win32": "windows", "linux": "linux"}[platform]
@@ -99,7 +102,7 @@ https.get = function(url, options, callback) {
             checksum.write_text("0" * 64 + "\n")
             if install(root / "bad", False).returncode == 0:
                 raise RuntimeError("installer accepted an incorrect archive digest")
-            print(f"PASS npm {major} installed {result}; corrupt archive rejected")
+            print(f"PASS npm {npm_version} installed {result}; corrupt archive rejected")
         finally:
             server.shutdown()
             worker.join()
@@ -110,6 +113,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--npm-cli", type=Path, default=os.environ.get("npm_execpath"))
+    parser.add_argument("--expect-npm-major", type=int, help="Fail if the selected npm CLI has a different major version")
     args = parser.parse_args()
     binary = args.binary.with_suffix(".exe") if os.name == "nt" else args.binary
-    test_install(binary.resolve(strict=True), args.npm_cli.resolve(strict=True))
+    test_install(binary.resolve(strict=True), args.npm_cli.resolve(strict=True), args.expect_npm_major)

@@ -64,9 +64,9 @@ jobs:
       - name: Exercise the Bash installer with the candidate executable
         run: NARSIL_INSTALLER_TEST_BINARY="$RUNNER_TEMP/installed/bin/narsil-mcp" bash scripts/test-installer.sh
       - name: Install the real package on npm 12
-        run: npm --prefix npm run test:installed -- --binary "$RUNNER_TEMP/installed/bin/narsil-mcp"
+        run: npx --yes --package=npm@12 -- npm --prefix npm run test:installed -- --expect-npm-major 12 --binary "$RUNNER_TEMP/installed/bin/narsil-mcp"
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
       - name: Install the real package on npm 10
-        run: npm --prefix npm run test:installed -- --binary "$RUNNER_TEMP/installed/bin/narsil-mcp"
+        run: npx --yes --package=npm@10 -- npm --prefix npm run test:installed -- --expect-npm-major 10 --binary "$RUNNER_TEMP/installed/bin/narsil-mcp"

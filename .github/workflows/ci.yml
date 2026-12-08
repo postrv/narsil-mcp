@@ -133,14 +133,14 @@ jobs:
         with:
           node-version: '20'
       - name: Install and run the binary with npm 10
-        run: npm --prefix npm run test:installed -- --binary ../target/debug/narsil-mcp
+        run: npx --yes --package=npm@10 -- npm --prefix npm run test:installed -- --expect-npm-major 10 --binary ../target/debug/narsil-mcp
       - uses: actions/setup-node@v4
         with:
           node-version: '26'
       - name: Test the npm 12 launcher and approved install
         run: |
-          npm --prefix npm test
-          npm --prefix npm run test:installed -- --binary ../target/debug/narsil-mcp
+          npx --yes --package=npm@12 -- npm --prefix npm test
+          npx --yes --package=npm@12 -- npm --prefix npm run test:installed -- --expect-npm-major 12 --binary ../target/debug/narsil-mcp
 
       - name: Verify local-only graph queries with unified HTTP feature
         run: cargo test --locked --lib --features "graph,oxigraph/http-client" test_external_service -- --test-threads=1
