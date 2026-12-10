@@ -34,6 +34,7 @@ use crate::symbols::{Symbol, SymbolKind};
 use crate::type_inference::{TypeError, TypeInferencer};
 
 mod chunks;
+mod crypto;
 
 /// Metadata about an indexed repository
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5581,42 +5582,35 @@ impl CodeIntelEngine {
         use crate::supply_chain::{SbomFormat, SupplyChainAnalyzer};
 
         let repo_path = self.get_repo_path(repo_name)?;
-        let analyzer = SupplyChainAnalyzer::new();
-
-        // Get project name and version from manifest if available
-        let (project_name, project_version) = self.get_project_info(&repo_path);
-
+        let limits = self.limits;
+        let name = repo_name.to_owned();
         let sbom_format = match format.to_lowercase().as_str() {
             "spdx" => SbomFormat::Spdx,
             "json" => SbomFormat::Json,
             _ => SbomFormat::CycloneDX,
         };
 
-        match analyzer.generate_sbom(
-            &repo_path,
-            &project_name,
-            &project_version,
-            sbom_format,
-            compact,
-        ) {
-            Ok(sbom) => {
-                let mut output = String::new();
-                output.push_str(&format!("# Software Bill of Materials: {}\n\n", repo_name));
-                output.push_str(&format!("**Format**: {:?}\n", sbom_format));
-                output.push_str(&format!(
-                    "**Project**: {} v{}\n\n",
-                    project_name, project_version
-                ));
-                if compact {
-                    output.push_str("**Output**: Compact (minified)\n\n");
-                }
-                output.push_str("```json\n");
-                output.push_str(&sbom);
-                output.push_str("\n```\n");
-                Ok(output)
+        tokio::task::spawn_blocking(move || {
+            let root = inventory_root(&repo_path)?;
+            let (project_name, project_version) = Self::get_project_info(&root, limits.max_file_size);
+            let sbom = SupplyChainAnalyzer::new().generate_sbom_for_registered_root(
+                &root, &project_name, &project_version, sbom_format, compact, limits,
+            ).map_err(|error| anyhow!("Failed to generate SBOM: {error}"))?;
+            let mut output = format!(
+                "# Software Bill of Materials: {name}\n\n**Format**: {sbom_format:?}\n**Project**: {project_name}"
+            );
+            if !project_version.is_empty() {
+                output.push_str(&format!(" v{project_version}"));
             }
-            Err(e) => Err(anyhow!("Failed to generate SBOM: {}", e)),
-        }
+            output.push_str("\n\n");
+            if compact {
+                output.push_str("**Output**: Compact (minified)\n\n");
+            }
+            output.push_str("```json\n");
+            output.push_str(&sbom);
+            output.push_str("\n```\n");
+            Ok(output)
+        }).await?
     }
 
     /// Check dependencies for known vulnerabilities
@@ -5974,56 +5968,35 @@ impl CodeIntelEngine {
     }
 
     /// Helper: Get project name and version from manifest files
-    fn get_project_info(&self, repo_path: &std::path::Path) -> (String, String) {
-        // Try Cargo.toml
-        let cargo_toml = repo_path.join("Cargo.toml");
-        if cargo_toml.exists() {
-            if let Ok(content) = std::fs::read_to_string(&cargo_toml) {
-                if let Ok(parsed) = toml::from_str::<toml::Value>(&content) {
-                    let name = parsed
-                        .get("package")
-                        .and_then(|p| p.get("name"))
-                        .and_then(|n| n.as_str())
-                        .unwrap_or("unknown")
-                        .to_string();
-                    let version = parsed
-                        .get("package")
-                        .and_then(|p| p.get("version"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("0.0.0")
-                        .to_string();
-                    return (name, version);
-                }
+    fn get_project_info(repo_path: &Path, max_bytes: u64) -> (String, String) {
+        let read = |file| {
+            crate::inventory_files::read_text(repo_path, &repo_path.join(file), max_bytes).ok()
+        };
+        let cargo = read("Cargo.toml").and_then(|text| toml::from_str::<toml::Value>(&text).ok());
+        if let Some(package) = cargo.as_ref().and_then(|doc| doc.get("package")) {
+            if let Some(name) = package.get("name").and_then(toml::Value::as_str) {
+                let version = package
+                    .get("version")
+                    .and_then(toml::Value::as_str)
+                    .unwrap_or_default();
+                return (name.to_owned(), version.to_owned());
             }
         }
-
-        // Try package.json
-        let package_json = repo_path.join("package.json");
-        if package_json.exists() {
-            if let Ok(content) = std::fs::read_to_string(&package_json) {
-                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&content) {
-                    let name = parsed
-                        .get("name")
-                        .and_then(|n| n.as_str())
-                        .unwrap_or("unknown")
-                        .to_string();
-                    let version = parsed
-                        .get("version")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("0.0.0")
-                        .to_string();
-                    return (name, version);
-                }
+        let npm = read("package.json")
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+        if let Some(package) = npm {
+            if let Some(name) = package["name"].as_str() {
+                return (
+                    name.to_owned(),
+                    package["version"].as_str().unwrap_or_default().to_owned(),
+                );
             }
         }
-
-        // Fallback to directory name
         let name = repo_path
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("unknown")
-            .to_string();
-        (name, "0.0.0".to_string())
+            .unwrap_or("project");
+        (name.to_owned(), String::new())
     }
 
     // =========================================================================
@@ -8171,6 +8144,18 @@ fn format_finding(f: &crate::security_rules::SecurityFinding) -> String {
         s.push_str("\n```\n\n");
     }
     s
+}
+
+/// Verify the registered path still denotes the same directory before walking live files.
+fn inventory_root(registered: &Path) -> Result<PathBuf> {
+    let canonical = registered.canonicalize()?;
+    anyhow::ensure!(
+        registered.symlink_metadata()?.is_dir()
+            && (canonical == registered
+                || crate::persist::normalize_repository_path(canonical.clone()) == registered),
+        "Inventory root changed or is unavailable"
+    );
+    Ok(canonical)
 }
 
 /// Parse severity threshold from string

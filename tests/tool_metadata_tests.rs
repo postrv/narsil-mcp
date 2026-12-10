@@ -9,11 +9,11 @@ use std::collections::HashSet;
 
 #[test]
 fn test_tool_metadata_complete() {
-    // All 93 tools should have metadata
+    // All 95 tools should have metadata
     assert_eq!(
         TOOL_METADATA.len(),
-        93,
-        "Expected 93 tools to have metadata"
+        95,
+        "Expected 95 tools to have metadata"
     );
 
     // Each tool should have complete, valid metadata
@@ -269,8 +269,8 @@ fn test_category_counts() {
     );
     assert_eq!(
         count_by_category(ToolCategory::SupplyChain),
-        4,
-        "SupplyChain category should have 4 tools"
+        6,
+        "SupplyChain category should have 6 tools"
     );
     assert_eq!(
         count_by_category(ToolCategory::Analysis),

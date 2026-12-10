@@ -61,6 +61,11 @@ jobs:
           tar -xzf "$archive" -C "$RUNNER_TEMP"
           cargo install --locked --path "$RUNNER_TEMP/$package" --features frontend --root "$RUNNER_TEMP/installed"
           python3 scripts/test-embedded-ui.py "$RUNNER_TEMP/installed/bin/narsil-mcp"
+      - name: Validate the installed server's inventory reports against the published schemas
+        run: |
+          python3 -m venv "$RUNNER_TEMP/inventory-validator"
+          "$RUNNER_TEMP/inventory-validator/bin/pip" install 'jsonschema[format-nongpl]==4.25.1'
+          "$RUNNER_TEMP/inventory-validator/bin/python" scripts/test-inventory-reports.py "$RUNNER_TEMP/installed/bin/narsil-mcp"
       - name: Exercise the Bash installer with the candidate executable
         run: NARSIL_INSTALLER_TEST_BINARY="$RUNNER_TEMP/installed/bin/narsil-mcp" bash scripts/test-installer.sh
       - name: Install the real package on npm 12

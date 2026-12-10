@@ -1,7 +1,6 @@
 //! Identify Cargo workspace members without executing Cargo or following paths
 //! outside the manifest inventory.
 
-use super::read_manifest;
 use anyhow::{ensure, Context, Result};
 use glob::{MatchOptions, Pattern};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -159,6 +158,7 @@ pub(super) fn members(
     manifests: &BTreeSet<PathBuf>,
     max_size: u64,
     gaps: &mut Vec<String>,
+    read_manifest: impl Fn(&Path, u64) -> Result<String>,
 ) -> Result<HashMap<PathBuf, Member>> {
     let mut covered = HashMap::new();
     if !manifests.iter().any(|path| path.ends_with("Cargo.lock"))

@@ -135,6 +135,8 @@ impl ToolRegistry {
 
         // Register supply chain handlers
         registry.register(Box::new(supply_chain::GenerateSbomHandler));
+        registry.register(Box::new(supply_chain::CryptoReportHandler::Cbom));
+        registry.register(Box::new(supply_chain::CryptoReportHandler::Migration));
         registry.register(Box::new(supply_chain::CheckDependenciesHandler));
         registry.register(Box::new(supply_chain::CheckLicensesHandler));
         registry.register(Box::new(supply_chain::FindUpgradePathHandler));
@@ -211,6 +213,9 @@ impl ToolRegistry {
             | "add_remote_repo"
             | "list_remote_files"
             | "get_remote_file"
+            | "generate_sbom"
+            | "generate_cbom"
+            | "prioritize_pqc_migration"
             | "check_dependencies"
             | "find_upgrade_path"
             | "get_symbol_definition"

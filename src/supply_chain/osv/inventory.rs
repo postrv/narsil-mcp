@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-mod workspaces;
+use crate::supply_chain::workspaces;
 
 pub(crate) struct Inventory {
     pub(crate) deps: Vec<Dependency>,
@@ -57,19 +57,7 @@ pub(crate) fn project_inventory(
         let Some(name) = entry.file_name().to_str() else {
             continue;
         };
-        if Ecosystem::from_file(name) != Ecosystem::Unknown
-            || matches!(
-                name,
-                "pnpm-lock.yaml"
-                    | "npm-shrinkwrap.json"
-                    | "uv.lock"
-                    | "poetry.lock"
-                    | "Pipfile.lock"
-                    | "bun.lock"
-                    | "bun.lockb"
-                    | "packages.lock.json"
-            )
-        {
+        if Ecosystem::from_file(name) != Ecosystem::Unknown {
             manifests.insert(entry.into_path());
         }
     }
@@ -98,11 +86,17 @@ pub(super) fn inventory_from_manifests(
     });
     let mut locked_npm = HashSet::new();
     let mut locked_locals: HashMap<&Path, HashSet<(String, String)>> = HashMap::new();
-    let members = workspaces::members(root, &manifests, limits.max_file_size, &mut gaps)
-        .unwrap_or_else(|error| {
-            gaps.push(error.to_string());
-            HashMap::new()
-        });
+    let members = workspaces::members(
+        root,
+        &manifests,
+        limits.max_file_size,
+        &mut gaps,
+        read_manifest,
+    )
+    .unwrap_or_else(|error| {
+        gaps.push(error.to_string());
+        HashMap::new()
+    });
     for path in paths {
         let label = path.strip_prefix(root)?.display();
         let name = path

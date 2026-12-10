@@ -72,6 +72,8 @@ impl Preset {
                     "neural_search",
                     "find_semantic_clones",
                     "generate_sbom",
+                    "generate_cbom",
+                    "prioritize_pqc_migration",
                     "check_dependencies",
                     "check_licenses",
                     "scan_security",
@@ -224,8 +226,10 @@ impl Preset {
             "get_security_summary",
             "explain_vulnerability",
             "suggest_fix",
-            // Supply chain (4)
+            // Supply chain (6)
             "generate_sbom",
+            "generate_cbom",
+            "prioritize_pqc_migration",
             "check_dependencies",
             "check_licenses",
             "find_upgrade_path",

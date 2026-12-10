@@ -4,7 +4,14 @@
 //! - SBOM (Software Bill of Materials) generation in CycloneDX and SPDX formats
 //! - Dependency vulnerability scanning via OSV (Open Source Vulnerabilities) API
 //! - License compliance checking and compatibility analysis
-//! - Package manager support for Cargo.toml, package.json, requirements.txt, go.mod
+//! - Recursive manifest discovery with package coordinates, provenance and explicit coverage gaps
+
+mod manifests;
+mod npm_scopes;
+pub(crate) mod sbom_inventory;
+#[cfg(test)]
+mod sbom_tests;
+mod workspaces;
 
 #[cfg(feature = "native")]
 pub(crate) mod osv;
@@ -33,24 +40,54 @@ pub enum SbomFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Ecosystem {
-    Cargo, // Rust - Cargo.toml
-    Npm,   // JavaScript/Node - package.json
-    PyPI,  // Python - requirements.txt, pyproject.toml
-    Go,    // Go - go.mod
-    Maven, // Java - pom.xml
-    NuGet, // .NET - *.csproj
+    Cargo, // Rust - Cargo.toml, Cargo.lock
+    Npm,   // JavaScript/Node - package.json, package-lock.json, yarn.lock, pnpm-lock.yaml, bun.lock
+    PyPI,  // Python - requirements.txt, pyproject.toml, uv.lock, poetry.lock, Pipfile, Pipfile.lock
+    Go,    // Go - go.mod, go.sum
+    Maven, // JVM - pom.xml, build.gradle(.kts), gradle.lockfile, libs.versions.toml
+    NuGet, // .NET - *.csproj, *.fsproj, *.vbproj, packages.config, packages.lock.json
     Unknown,
+    Composer,  // PHP - composer.json, composer.lock
+    RubyGems,  // Ruby - Gemfile, Gemfile.lock
+    Swift,     // Swift - Package.resolved, Package.swift
+    Pub,       // Dart/Flutter - pubspec.lock, pubspec.yaml
+    Hex,       // Elixir/Erlang - mix.lock
+    CocoaPods, // iOS/macOS - Podfile.lock
+    Conan,     // C/C++ - conan.lock
+    Vcpkg,     // C/C++ - vcpkg.json
 }
 
 impl Ecosystem {
     pub fn from_file(filename: &str) -> Self {
         match filename {
             "Cargo.toml" | "Cargo.lock" => Ecosystem::Cargo,
-            "package.json" | "package-lock.json" | "yarn.lock" => Ecosystem::Npm,
-            "requirements.txt" | "pyproject.toml" | "Pipfile" | "setup.py" => Ecosystem::PyPI,
+            "package.json"
+            | "package-lock.json"
+            | "npm-shrinkwrap.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lock"
+            | "bun.lockb" => Ecosystem::Npm,
+            "requirements.txt" | "pyproject.toml" | "Pipfile" | "setup.py" | "uv.lock"
+            | "poetry.lock" | "Pipfile.lock" => Ecosystem::PyPI,
+            "composer.json" | "composer.lock" => Ecosystem::Composer,
+            "Gemfile" | "Gemfile.lock" => Ecosystem::RubyGems,
             "go.mod" | "go.sum" => Ecosystem::Go,
-            "pom.xml" => Ecosystem::Maven,
-            f if f.ends_with(".csproj") || f == "packages.config" => Ecosystem::NuGet,
+            "pom.xml" | "build.gradle" | "build.gradle.kts" | "gradle.lockfile"
+            | "libs.versions.toml" => Ecosystem::Maven,
+            "packages.config" | "packages.lock.json" => Ecosystem::NuGet,
+            f if [".csproj", ".fsproj", ".vbproj"]
+                .iter()
+                .any(|ext| f.ends_with(ext)) =>
+            {
+                Ecosystem::NuGet
+            }
+            "Package.resolved" | "Package.swift" => Ecosystem::Swift,
+            "pubspec.lock" | "pubspec.yaml" => Ecosystem::Pub,
+            "mix.lock" => Ecosystem::Hex,
+            "Podfile.lock" => Ecosystem::CocoaPods,
+            "conan.lock" => Ecosystem::Conan,
+            "vcpkg.json" => Ecosystem::Vcpkg,
             _ => Ecosystem::Unknown,
         }
     }
@@ -58,11 +95,47 @@ impl Ecosystem {
     pub fn manifest_files(&self) -> &[&str] {
         match self {
             Ecosystem::Cargo => &["Cargo.toml", "Cargo.lock"],
-            Ecosystem::Npm => &["package.json", "package-lock.json", "yarn.lock"],
-            Ecosystem::PyPI => &["requirements.txt", "pyproject.toml", "Pipfile", "setup.py"],
+            Ecosystem::Npm => &[
+                "package.json",
+                "package-lock.json",
+                "npm-shrinkwrap.json",
+                "pnpm-lock.yaml",
+                "yarn.lock",
+                "bun.lock",
+                "bun.lockb",
+            ],
+            Ecosystem::PyPI => &[
+                "requirements.txt",
+                "pyproject.toml",
+                "uv.lock",
+                "poetry.lock",
+                "Pipfile",
+                "Pipfile.lock",
+                "setup.py",
+            ],
             Ecosystem::Go => &["go.mod", "go.sum"],
-            Ecosystem::Maven => &["pom.xml"],
-            Ecosystem::NuGet => &["*.csproj", "packages.config"],
+            Ecosystem::Maven => &[
+                "pom.xml",
+                "build.gradle",
+                "build.gradle.kts",
+                "gradle.lockfile",
+                "libs.versions.toml",
+            ],
+            Ecosystem::NuGet => &[
+                "*.csproj",
+                "*.vbproj",
+                "*.fsproj",
+                "packages.config",
+                "packages.lock.json",
+            ],
+            Ecosystem::Composer => &["composer.json", "composer.lock"],
+            Ecosystem::RubyGems => &["Gemfile", "Gemfile.lock"],
+            Ecosystem::Swift => &["Package.resolved", "Package.swift"],
+            Ecosystem::Pub => &["pubspec.lock", "pubspec.yaml"],
+            Ecosystem::Hex => &["mix.lock"],
+            Ecosystem::CocoaPods => &["Podfile.lock"],
+            Ecosystem::Conan => &["conan.lock"],
+            Ecosystem::Vcpkg => &["vcpkg.json"],
             Ecosystem::Unknown => &[],
         }
     }
@@ -99,6 +172,28 @@ impl Dependency {
 
     pub fn purl(&self) -> String {
         // Package URL format: pkg:type/namespace/name@version
+        let mut purl = format!(
+            "{}@{}",
+            self.package_url_base(),
+            encode_segment(&self.version)
+        );
+        if self.ecosystem == Ecosystem::Conan {
+            if let Some(reference) = self
+                .source
+                .as_deref()
+                .and_then(manifests::ConanReference::parse)
+            {
+                let params = reference.qualifiers();
+                if !params.is_empty() {
+                    purl.push('?');
+                    purl.push_str(&params.join("&"));
+                }
+            }
+        }
+        purl
+    }
+
+    pub(crate) fn package_url_base(&self) -> String {
         let pkg_type = match self.ecosystem {
             Ecosystem::Cargo => "cargo",
             Ecosystem::Npm => "npm",
@@ -106,10 +201,93 @@ impl Dependency {
             Ecosystem::Go => "golang",
             Ecosystem::Maven => "maven",
             Ecosystem::NuGet => "nuget",
-            Ecosystem::Unknown => "generic",
+            Ecosystem::Composer => "composer",
+            Ecosystem::RubyGems => "gem",
+            Ecosystem::Swift => "swift",
+            Ecosystem::Pub => "pub",
+            Ecosystem::Hex => "hex",
+            Ecosystem::CocoaPods => "cocoapods",
+            Ecosystem::Conan => "conan",
+            Ecosystem::Vcpkg | Ecosystem::Unknown => "generic",
         };
-        format!("pkg:{}/{}@{}", pkg_type, self.name, self.version)
+        let name = match self.ecosystem {
+            Ecosystem::Maven => self.name.replace(':', "/"),
+            Ecosystem::PyPI => self
+                .name
+                .to_ascii_lowercase()
+                .split(['.', '_', '-'])
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("-"),
+            Ecosystem::Composer | Ecosystem::Pub | Ecosystem::Hex => self.name.to_ascii_lowercase(),
+            _ => self.name.clone(),
+        };
+        let name = name
+            .split('/')
+            .map(encode_segment)
+            .collect::<Vec<_>>()
+            .join("/");
+        format!("pkg:{pkg_type}/{name}")
     }
+}
+
+fn encode_segment(value: &str) -> String {
+    use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+    const ENCODE: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'.')
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'~');
+    utf8_percent_encode(value, ENCODE).to_string()
+}
+
+pub(crate) fn decode_sri_hex(integrity: &str) -> Option<String> {
+    use base64::Engine as _;
+    let bytes = integrity
+        .split_whitespace()
+        .filter_map(|token| {
+            let (alg, encoded) = token.split_once('-')?;
+            let expected = match alg {
+                "sha256" => 32,
+                "sha384" => 48,
+                "sha512" => 64,
+                _ => return None,
+            };
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .ok()?;
+            (bytes.len() == expected).then_some(bytes)
+        })
+        .max_by_key(Vec::len)?;
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Some(hex)
+}
+
+fn parse_sbom_hash(raw: &str) -> Option<SbomHash> {
+    let trimmed = match raw.split_once(':') {
+        Some(("sha256", value)) if value.len() == 64 => value,
+        Some(("sha384", value)) if value.len() == 96 => value,
+        Some(("sha512", value)) if value.len() == 128 => value,
+        Some(_) => return None,
+        None => raw,
+    };
+    if !trimmed.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let alg = match trimmed.len() {
+        64 => "SHA-256",
+        96 => "SHA-384",
+        128 => "SHA-512",
+        _ => return None,
+    };
+    Some(SbomHash {
+        alg: alg.into(),
+        content: trimmed.to_ascii_lowercase(),
+    })
 }
 
 /// Vulnerability severity levels
@@ -259,8 +437,17 @@ pub struct Sbom {
     pub serial_number: String,
     pub version: u32,
     pub metadata: SbomMetadata,
+    #[serde(default)]
+    pub coverage: SbomCoverage,
     pub components: Vec<SbomComponent>,
     pub dependencies: Vec<SbomDependency>,
+}
+
+/// Manifest files successfully parsed and limitations on the static inventory.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SbomCoverage {
+    pub manifests: Vec<String>,
+    pub gaps: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -273,6 +460,10 @@ pub struct SbomMetadata {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SbomComponent {
     pub bom_ref: String,
+    #[serde(default)]
+    pub manifests: Vec<String>,
+    #[serde(default)]
+    pub locked: bool,
     pub component_type: String, // "library", "application", "framework"
     pub name: String,
     pub version: String,
@@ -407,6 +598,9 @@ impl SupplyChainAnalyzer {
         if let Some(packages) = parsed.get("packages").and_then(|v| v.as_object()) {
             for (key, value) in packages {
                 // Workspace descriptors and the root package are not installations.
+                if value["link"] == true {
+                    continue;
+                }
                 if let Some((_, installed_name)) = key.rsplit_once("node_modules/") {
                     deps.push(Self::npm_lock_dependency(installed_name, value));
                 }
@@ -437,6 +631,7 @@ impl SupplyChainAnalyzer {
         dep.dev_dependency = value["dev"].as_bool().unwrap_or(false);
         dep.optional = value["optional"].as_bool().unwrap_or(false);
         dep.source = value["resolved"].as_str().map(String::from);
+        dep.checksum = value["integrity"].as_str().and_then(decode_sri_hex);
         dep
     }
 
@@ -926,28 +1121,25 @@ impl SupplyChainAnalyzer {
     fn parse_cargo_manifest(&self, parsed: &toml::Value) -> Result<Vec<Dependency>, String> {
         let mut deps = Vec::new();
 
-        // Parse [dependencies]
-        if let Some(dependencies) = parsed.get("dependencies").and_then(|v| v.as_table()) {
-            for (name, value) in dependencies {
-                let dep = self.parse_cargo_dependency(name, value, false)?;
-                deps.push(dep);
-            }
-        }
-
-        // Parse [dev-dependencies]
-        if let Some(dev_deps) = parsed.get("dev-dependencies").and_then(|v| v.as_table()) {
-            for (name, value) in dev_deps {
-                let mut dep = self.parse_cargo_dependency(name, value, true)?;
-                dep.dev_dependency = true;
-                deps.push(dep);
-            }
-        }
-
-        // Parse [build-dependencies]
-        if let Some(build_deps) = parsed.get("build-dependencies").and_then(|v| v.as_table()) {
-            for (name, value) in build_deps {
-                let dep = self.parse_cargo_dependency(name, value, true)?;
-                deps.push(dep);
+        // Cargo accepts the same dependency tables at the top level and under target selectors.
+        let targets = parsed
+            .get("target")
+            .and_then(toml::Value::as_table)
+            .into_iter()
+            .flat_map(|table| table.values());
+        for table in std::iter::once(parsed).chain(targets) {
+            for (key, dev) in [
+                ("dependencies", false),
+                ("dev-dependencies", true),
+                ("dev_dependencies", true),
+                ("build-dependencies", true),
+                ("build_dependencies", true),
+            ] {
+                if let Some(entries) = table.get(key).and_then(toml::Value::as_table) {
+                    for (name, value) in entries {
+                        deps.push(self.parse_cargo_dependency(name, value, dev)?);
+                    }
+                }
             }
         }
 
@@ -1213,7 +1405,8 @@ impl SupplyChainAnalyzer {
             }
 
             // Check for require block start
-            if line.starts_with("require (") || line == "require (" {
+            if line.starts_with("require (") || line == "require (" || line.starts_with("require(")
+            {
                 in_require = true;
                 continue;
             }
@@ -1272,9 +1465,72 @@ impl SupplyChainAnalyzer {
         format: SbomFormat,
         compact: bool,
     ) -> Result<String, String> {
-        let deps = self.parse_dependencies(project_path)?;
+        self.generate_sbom_with_limits(
+            project_path,
+            project_name,
+            project_version,
+            format,
+            compact,
+            crate::ignore::IndexLimits::from_env(),
+        )
+    }
 
-        let sbom = self.create_sbom(project_name, project_version, deps, format);
+    /// Inventory repository manifests within the supplied entry, package and file-size limits.
+    /// Gaps in the static inventory are included in each format.
+    ///
+    /// # Errors
+    /// Returns an error if the repository cannot be opened or the output cannot be serialized.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use narsil_mcp::{ignore::IndexLimits, supply_chain::{SupplyChainAnalyzer, SbomFormat}};
+    /// let sbom = SupplyChainAnalyzer::new().generate_sbom_with_limits(
+    ///     std::path::Path::new("."), "project", "1.0", SbomFormat::CycloneDX, true,
+    ///     IndexLimits::default(),
+    /// )?;
+    /// # Ok::<(), String>(())
+    /// ```
+    pub fn generate_sbom_with_limits(
+        &self,
+        project_path: &Path,
+        project_name: &str,
+        project_version: &str,
+        format: SbomFormat,
+        compact: bool,
+        limits: crate::ignore::IndexLimits,
+    ) -> Result<String, String> {
+        if !project_path
+            .symlink_metadata()
+            .map_err(|e| e.to_string())?
+            .is_dir()
+        {
+            return Err("expected a repository directory".into());
+        }
+        let canonical = project_path.canonicalize().map_err(|e| e.to_string())?;
+        self.generate_sbom_for_registered_root(
+            &canonical,
+            project_name,
+            project_version,
+            format,
+            compact,
+            limits,
+        )
+    }
+
+    /// Generate an inventory without replacing the caller's registered root identity.
+    pub(crate) fn generate_sbom_for_registered_root(
+        &self,
+        project_path: &Path,
+        project_name: &str,
+        project_version: &str,
+        format: SbomFormat,
+        compact: bool,
+        limits: crate::ignore::IndexLimits,
+    ) -> Result<String, String> {
+        let inventory =
+            sbom_inventory::collect(project_path, limits, self).map_err(|e| e.to_string())?;
+        let sbom = self.create_sbom(project_name, project_version, inventory, format);
 
         match format {
             SbomFormat::CycloneDX => self.render_cyclonedx(&sbom, compact),
@@ -1295,14 +1551,16 @@ impl SupplyChainAnalyzer {
         &self,
         project_name: &str,
         project_version: &str,
-        deps: Vec<Dependency>,
+        inventory: sbom_inventory::Inventory,
         format: SbomFormat,
     ) -> Sbom {
-        let timestamp = chrono::Utc::now().to_rfc3339();
+        let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let serial = format!("urn:uuid:{}", uuid::Uuid::new_v4());
 
         let root_component = SbomComponent {
-            bom_ref: format!("{}@{}", project_name, project_version),
+            bom_ref: "root-project".into(),
+            locked: false,
+            manifests: Vec::new(),
             component_type: "application".to_string(),
             name: project_name.to_string(),
             version: project_version.to_string(),
@@ -1312,39 +1570,43 @@ impl SupplyChainAnalyzer {
             external_references: Vec::new(),
         };
 
-        let components: Vec<SbomComponent> = deps
-            .iter()
-            .map(|dep| SbomComponent {
-                bom_ref: format!("{}@{}", dep.name, dep.version),
-                component_type: "library".to_string(),
-                name: dep.name.clone(),
-                version: dep.version.clone(),
-                purl: Some(dep.purl()),
-                licenses: dep.license.iter().cloned().collect(),
-                hashes: dep
-                    .checksum
-                    .iter()
-                    .map(|h| SbomHash {
-                        alg: "SHA-256".to_string(),
-                        content: h.clone(),
-                    })
-                    .collect(),
-                external_references: dep
-                    .source
-                    .iter()
-                    .map(|s| SbomExternalRef {
-                        ref_type: "vcs".to_string(),
-                        url: s.clone(),
-                    })
-                    .collect(),
-            })
-            .collect();
-
-        let dependencies: Vec<SbomDependency> = deps
-            .iter()
-            .map(|dep| SbomDependency {
-                ref_id: format!("{}@{}", dep.name, dep.version),
-                depends_on: dep.dependencies.clone(),
+        let components = inventory
+            .packages
+            .into_iter()
+            .enumerate()
+            .map(|(index, p)| {
+                let dep = p.dep;
+                // Direct references may embed userinfo, tokens or private repository paths.
+                let reference = dep.version.contains("://")
+                    || ["git:", "path:", "file:", "git@", "git+"]
+                        .iter()
+                        .any(|prefix| dep.version.starts_with(prefix));
+                let purl = if p.locked && !reference {
+                    dep.purl()
+                } else {
+                    dep.package_url_base()
+                };
+                let version = if reference {
+                    "source reference".to_string()
+                } else {
+                    dep.version
+                };
+                SbomComponent {
+                    bom_ref: format!("component-{index}"),
+                    locked: p.locked,
+                    manifests: p.manifests.into_iter().collect(),
+                    component_type: "library".into(),
+                    name: dep.name,
+                    version,
+                    purl: Some(purl),
+                    licenses: dep.license.into_iter().collect(),
+                    hashes: dep
+                        .checksum
+                        .into_iter()
+                        .filter_map(|h| parse_sbom_hash(&h))
+                        .collect(),
+                    external_references: Vec::new(),
+                }
             })
             .collect();
 
@@ -1362,14 +1624,14 @@ impl SupplyChainAnalyzer {
                 tools: vec!["narsil-mcp".to_string()],
                 component: Some(root_component),
             },
+            coverage: inventory.coverage,
             components,
-            dependencies,
+            dependencies: Vec::new(),
         }
     }
 
     fn render_cyclonedx(&self, sbom: &Sbom, compact: bool) -> Result<String, String> {
         let mut output = serde_json::json!({
-            "$schema": "https://cyclonedx.org/schema/bom-1.5.schema.json",
             "bomFormat": "CycloneDX",
             "specVersion": sbom.spec_version,
             "serialNumber": sbom.serial_number,
@@ -1385,15 +1647,25 @@ impl SupplyChainAnalyzer {
                     "bom-ref": c.bom_ref,
                     "type": c.component_type,
                     "name": c.name,
-                    "version": c.version
+                    "properties": c.manifests.iter().map(|path| serde_json::json!({"name":"narsil:manifest","value":path})).collect::<Vec<_>>()
                 });
+                if c.locked {
+                    comp["version"] = serde_json::json!(c.version);
+                } else if let Some(properties) = comp["properties"].as_array_mut() {
+                    properties.push(serde_json::json!({"name":"narsil:declared-version","value":c.version}));
+                }
+                if !c.hashes.is_empty() { comp["hashes"] = serde_json::json!(c.hashes); }
                 if let Some(purl) = &c.purl {
                     comp["purl"] = serde_json::Value::String(purl.clone());
                 }
                 if !c.licenses.is_empty() {
                     comp["licenses"] = serde_json::json!(
                         c.licenses.iter().map(|l| {
-                            serde_json::json!({ "license": { "id": l } })
+                            if spdx::Expression::parse(l).is_ok() {
+                                serde_json::json!({ "expression": l })
+                            } else {
+                                serde_json::json!({ "license": { "name": l } })
+                            }
                         }).collect::<Vec<_>>()
                     );
                 }
@@ -1407,14 +1679,28 @@ impl SupplyChainAnalyzer {
             }).collect::<Vec<_>>()
         });
 
+        output["metadata"]["properties"] = serde_json::json!(sbom
+            .coverage
+            .manifests
+            .iter()
+            .map(|p| serde_json::json!({"name":"narsil:manifest","value":p}))
+            .chain(
+                sbom.coverage
+                    .gaps
+                    .iter()
+                    .map(|g| serde_json::json!({"name":"narsil:coverage-gap","value":g}))
+            )
+            .collect::<Vec<_>>());
         // Add root component to metadata if present
         if let Some(root) = &sbom.metadata.component {
             output["metadata"]["component"] = serde_json::json!({
                 "bom-ref": root.bom_ref,
                 "type": root.component_type,
-                "name": root.name,
-                "version": root.version
+                "name": root.name
             });
+            if !root.version.is_empty() {
+                output["metadata"]["component"]["version"] = serde_json::json!(root.version);
+            }
         }
 
         // Phase C1: Use compact or pretty JSON based on parameter
@@ -1428,51 +1714,62 @@ impl SupplyChainAnalyzer {
 
     fn render_spdx(&self, sbom: &Sbom, compact: bool) -> Result<String, String> {
         let doc_namespace = format!(
-            "https://spdx.org/spdxdocs/{}-{}",
-            sbom.metadata
-                .component
-                .as_ref()
-                .map(|c| c.name.as_str())
-                .unwrap_or("project"),
-            sbom.serial_number
+            "https://spdx.org/spdxdocs/narsil-{}",
+            sbom.serial_number.trim_start_matches("urn:uuid:")
         );
-
         let output = serde_json::json!({
             "spdxVersion": format!("SPDX-{}", sbom.spec_version),
             "dataLicense": "CC0-1.0",
             "SPDXID": "SPDXRef-DOCUMENT",
             "name": sbom.metadata.component.as_ref().map(|c| c.name.as_str()).unwrap_or("Unknown"),
             "documentNamespace": doc_namespace,
+            "comment": serde_json::to_string(&sbom.coverage).map_err(|e| e.to_string())?,
             "creationInfo": {
                 "created": sbom.metadata.timestamp,
                 "creators": sbom.metadata.tools.iter().map(|t| format!("Tool: {}", t)).collect::<Vec<_>>()
             },
             "packages": sbom.components.iter().enumerate().map(|(i, c)| {
-                serde_json::json!({
+                let mut package = serde_json::json!({
                     "SPDXID": format!("SPDXRef-Package-{}", i),
                     "name": c.name,
-                    "versionInfo": c.version,
+                    "comment": format!("Manifests: {}{}", c.manifests.join(", "), if c.locked {String::new()} else {format!("; declared version: {}", c.version)}),
                     "downloadLocation": c.external_references.first().map(|r| r.url.as_str()).unwrap_or("NOASSERTION"),
                     "filesAnalyzed": false,
-                    "licenseConcluded": c.licenses.first().cloned().unwrap_or_else(|| "NOASSERTION".to_string()),
-                    "licenseDeclared": c.licenses.first().cloned().unwrap_or_else(|| "NOASSERTION".to_string()),
+                    "licenseConcluded": "NOASSERTION",
+                    "licenseDeclared": c.licenses.first().filter(|l| spdx::Expression::parse(l).is_ok()).map_or("NOASSERTION", String::as_str),
                     "copyrightText": "NOASSERTION",
                     "externalRefs": c.purl.as_ref().map(|p| vec![serde_json::json!({
-                        "referenceCategory": "PACKAGE_MANAGER",
+                        "referenceCategory": "PACKAGE-MANAGER",
                         "referenceType": "purl",
                         "referenceLocator": p
                     })]).unwrap_or_default()
-                })
+                });
+                if c.locked {package["versionInfo"] = serde_json::json!(c.version);}
+                if !c.licenses.is_empty() {package["licenseComments"] = serde_json::json!(c.licenses.join(", "));}
+                if !c.hashes.is_empty() {
+                    let checksums: Vec<_> = c
+                        .hashes
+                        .iter()
+                        .filter_map(|h| {
+                            let alg = match h.alg.as_str() {
+                                "SHA-256" => "SHA256",
+                                "SHA-384" => "SHA384",
+                                "SHA-512" => "SHA512",
+                                "SHA-1" => "SHA1",
+                                _ => return None,
+                            };
+                            Some(serde_json::json!({"algorithm": alg, "checksumValue": h.content}))
+                        })
+                        .collect();
+                    if !checksums.is_empty() {
+                        package["checksums"] = serde_json::json!(checksums);
+                    }
+                }
+                package
             }).collect::<Vec<_>>(),
-            "relationships": sbom.dependencies.iter().flat_map(|d| {
-                d.depends_on.iter().map(|dep| {
-                    serde_json::json!({
-                        "spdxElementId": format!("SPDXRef-Package-{}", d.ref_id),
-                        "relationshipType": "DEPENDS_ON",
-                        "relatedSpdxElement": format!("SPDXRef-Package-{}", dep)
-                    })
-                }).collect::<Vec<_>>()
-            }).collect::<Vec<_>>()
+            "relationships": sbom.components.iter().enumerate().map(|(i, _)| serde_json::json!({
+                "spdxElementId":"SPDXRef-DOCUMENT", "relationshipType":"DESCRIBES", "relatedSpdxElement":format!("SPDXRef-Package-{i}")
+            })).collect::<Vec<_>>()
         });
 
         // Phase C1: Use compact or pretty JSON based on parameter
@@ -2130,7 +2427,8 @@ serde = "1.0"
         assert!(sbom.contains("CycloneDX"));
         assert!(sbom.contains("\"specVersion\": \"1.5\""));
         assert!(sbom.contains("serde"));
-        assert!(sbom.contains("pkg:cargo/serde@1.0"));
+        assert!(sbom.contains("\"pkg:cargo/serde\""));
+        assert!(sbom.contains("narsil:declared-version"));
     }
 
     #[test]

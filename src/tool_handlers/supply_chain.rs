@@ -25,6 +25,37 @@ impl ToolHandler for GenerateSbomHandler {
     }
 }
 
+/// Offline cryptography inventory tools share discovery, scoping and serialization.
+pub(super) enum CryptoReportHandler {
+    Cbom,
+    Migration,
+}
+
+#[async_trait::async_trait]
+impl ToolHandler for CryptoReportHandler {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Cbom => "generate_cbom",
+            Self::Migration => "prioritize_pqc_migration",
+        }
+    }
+
+    async fn execute(&self, engine: &CodeIntelEngine, args: Value) -> Result<String> {
+        let render = match self {
+            Self::Cbom => crate::crypto_report::generate_cbom,
+            Self::Migration => crate::crypto_report::prioritize_pqc_migration,
+        };
+        engine
+            .crypto_report(
+                args.get_str("repo").unwrap_or(""),
+                args.get_bool_or("exclude_tests", true),
+                args.get_bool_or("compact", false),
+                render,
+            )
+            .await
+    }
+}
+
 /// Handler for check_dependencies tool
 pub struct CheckDependenciesHandler;
 
