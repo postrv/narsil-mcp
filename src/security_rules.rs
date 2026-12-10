@@ -87,11 +87,7 @@ pub fn is_test_file(path: &str) -> bool {
     }
 
     // Files explicitly named as vulnerable samples
-    if file_name.starts_with("vulnerable.") || file_name.starts_with("insecure.") {
-        return true;
-    }
-
-    false
+    file_name.starts_with("vulnerable.") || file_name.starts_with("insecure.")
 }
 
 /// Remove inline test-only Rust items while preserving line numbers.
