@@ -1,5 +1,5 @@
 {
-  description = "MCP server for code intelligence with 93 tools across 32 languages";
+  description = "MCP server for code intelligence with 95 tools across 32 languages";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";

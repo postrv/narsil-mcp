@@ -31,6 +31,7 @@ use std::collections::HashMap;
 /// assert!(is_test_file("src/foo_test.rs"));
 /// assert!(!is_test_file("src/main.rs"));
 /// ```
+#[must_use]
 pub fn is_test_file(path: &str) -> bool {
     let path_lower = format!("/{}", path.replace('\\', "/").to_lowercase());
 
@@ -47,7 +48,6 @@ pub fn is_test_file(path: &str) -> bool {
         // Also catch test-fixtures at start of path or after a slash
         || path_lower.contains("/test-fixtures/")
         // Security test sample directories
-        || path_lower.contains("/security/vulnerable")
         || path_lower.contains("/vulnerable/")
     {
         return true;
@@ -56,45 +56,38 @@ pub fn is_test_file(path: &str) -> bool {
     // File name patterns
     let file_name = path_lower.rsplit('/').next().unwrap_or("");
 
-    // Rust test files
-    if file_name.ends_with("_test.rs") || file_name.ends_with("_tests.rs") {
-        return true;
-    }
-
-    // JavaScript/TypeScript test files
-    if file_name.ends_with(".test.js")
-        || file_name.ends_with(".test.ts")
-        || file_name.ends_with(".test.jsx")
-        || file_name.ends_with(".test.tsx")
-        || file_name.ends_with(".spec.js")
-        || file_name.ends_with(".spec.ts")
-        || file_name.ends_with(".spec.jsx")
-        || file_name.ends_with(".spec.tsx")
-    {
-        return true;
-    }
-
-    // Python test files
-    if file_name.starts_with("test_") || file_name.ends_with("_test.py") {
-        return true;
-    }
-
-    // Go test files
-    if file_name.ends_with("_test.go") {
-        return true;
-    }
-
-    // Java test files
-    if file_name.ends_with("test.java") && file_name != "test.java" {
-        return true;
+    if let Some((stem, extension)) = file_name.rsplit_once('.') {
+        let script = matches!(
+            extension,
+            "py" | "sh" | "bash" | "zsh" | "ps1" | "js" | "mjs" | "cjs" | "ts"
+        );
+        if script && path_lower.contains("/scripts/") && stem.starts_with("test-") {
+            return true;
+        }
+        let test_name = match extension {
+            "rs" => stem == "tests" || stem.ends_with("_test") || stem.ends_with("_tests"),
+            "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" => {
+                stem.ends_with(".test") || stem.ends_with(".spec")
+            }
+            "py" => stem.starts_with("test_") || stem.ends_with("_test"),
+            "go" | "dart" => stem.ends_with("_test"),
+            "rb" => stem.ends_with("_spec") || stem.ends_with("_test"),
+            "java" | "kt" => {
+                // JVM test classes conventionally end in the case-sensitive word Test.
+                path.rsplit(['/', '\\'])
+                    .next()
+                    .and_then(|name| name.rsplit_once('.'))
+                    .is_some_and(|(class, _)| class.len() > 4 && class.ends_with("Test"))
+            }
+            _ => false,
+        };
+        if test_name {
+            return true;
+        }
     }
 
     // Files explicitly named as vulnerable samples
-    if file_name.starts_with("vulnerable.") || file_name.starts_with("insecure.") {
-        return true;
-    }
-
-    false
+    file_name.starts_with("vulnerable.") || file_name.starts_with("insecure.")
 }
 
 /// Remove inline test-only Rust items while preserving line numbers.
@@ -116,7 +109,7 @@ pub fn is_test_file(path: &str) -> bool {
 /// ```
 #[must_use]
 pub fn strip_inline_test_code<'a>(path: &str, code: &'a str) -> Cow<'a, str> {
-    if !path.ends_with(".rs") || !code.contains("#[cfg") || !code.contains("test") {
+    if !path.ends_with(".rs") || !code.contains("test") || !code.contains('#') {
         return Cow::Borrowed(code);
     }
 
@@ -129,13 +122,13 @@ pub fn strip_inline_test_code<'a>(path: &str, code: &'a str) -> Cow<'a, str> {
     let mut cursor = 0;
     for (start, end) in ranges {
         stripped.push_str(&code[cursor..start]);
-        for ch in code[start..end].chars() {
-            if ch == '\n' {
-                stripped.push('\n');
+        stripped.extend(code.as_bytes()[start..end].iter().map(|&byte| {
+            if byte == b'\n' {
+                '\n'
             } else {
-                stripped.push(' ');
+                ' '
             }
-        }
+        }));
         cursor = end;
     }
     stripped.push_str(&code[cursor..]);
@@ -144,211 +137,91 @@ pub fn strip_inline_test_code<'a>(path: &str, code: &'a str) -> Cow<'a, str> {
 }
 
 fn rust_cfg_test_ranges(code: &str) -> Vec<(usize, usize)> {
+    let mut parser = tree_sitter::Parser::new();
+    if parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let Some(tree) = parser.parse(code, None) else {
+        return Vec::new();
+    };
     let mut ranges = Vec::new();
-    let mut cursor = 0;
-
-    while let Some(relative_start) = code[cursor..].find("#[cfg") {
-        let start = cursor + relative_start;
-        let Some(attribute_end) = code[start..].find(']').map(|offset| start + offset + 1) else {
-            cursor = start + "#[cfg".len();
-            continue;
-        };
-
-        let attribute = &code[start..attribute_end];
-        if !attribute.contains("test") {
-            cursor = attribute_end;
-            continue;
-        }
-
-        let end = rust_cfg_item_end(code, attribute_end).unwrap_or(attribute_end);
-        ranges.push((start, end));
-        cursor = end;
-    }
-
-    ranges
-}
-
-fn rust_cfg_item_end(code: &str, after_cfg_attribute: usize) -> Option<usize> {
-    let mut cursor = after_cfg_attribute;
+    let mut covered_until = 0;
+    let mut cursor = tree.walk();
     loop {
-        cursor = skip_ascii_whitespace(code, cursor);
-        if !code[cursor..].starts_with("#[") {
-            break;
-        }
-
-        let attribute_end = code[cursor..].find(']').map(|offset| cursor + offset + 1)?;
-        cursor = attribute_end;
-    }
-
-    let (boundary, boundary_byte) = find_rust_item_boundary(code, cursor)?;
-    if boundary_byte == b';' {
-        return Some(boundary + 1);
-    }
-
-    find_matching_rust_brace(code, boundary)
-}
-
-fn skip_ascii_whitespace(code: &str, mut cursor: usize) -> usize {
-    while let Some(byte) = code.as_bytes().get(cursor) {
-        if byte.is_ascii_whitespace() {
-            cursor += 1;
-        } else {
-            break;
-        }
-    }
-    cursor
-}
-
-fn find_rust_item_boundary(code: &str, mut cursor: usize) -> Option<(usize, u8)> {
-    let bytes = code.as_bytes();
-
-    while cursor < bytes.len() {
-        if let Some(next) = skip_rust_non_code_token(bytes, cursor) {
-            cursor = next;
-            continue;
-        }
-
-        match bytes[cursor] {
-            b'{' | b';' => return Some((cursor, bytes[cursor])),
-            _ => cursor += 1,
-        }
-    }
-
-    None
-}
-
-fn find_matching_rust_brace(code: &str, open_brace: usize) -> Option<usize> {
-    let bytes = code.as_bytes();
-    let mut cursor = open_brace;
-    let mut depth = 0usize;
-
-    while cursor < bytes.len() {
-        if let Some(next) = skip_rust_non_code_token(bytes, cursor) {
-            cursor = next;
-            continue;
-        }
-
-        match bytes[cursor] {
-            b'{' => {
-                depth += 1;
-                cursor += 1;
-            }
-            b'}' => {
-                depth = depth.checked_sub(1)?;
-                cursor += 1;
-                if depth == 0 {
-                    return Some(cursor);
+        let node = cursor.node();
+        if node.start_byte() >= covered_until && node.kind() == "attribute_item" {
+            // Only an unconditional positive test predicate identifies test-only code.
+            // Matching syntax keeps string examples, comments and cfg(not(test)) intact.
+            if positive_test_attribute(node, code) {
+                // The grammar nests attributes inside initializer nodes but puts
+                // declaration attributes beside the field they qualify.
+                let mut next = match node.parent() {
+                    Some(field)
+                        if field.kind() == "field_initializer"
+                            || field.kind() == "shorthand_field_initializer" =>
+                    {
+                        Some(field)
+                    }
+                    _ => node.next_named_sibling(),
+                };
+                while let Some(item) = next {
+                    if !item.is_extra() && item.kind() != "attribute_item" {
+                        let separator = item.next_sibling().filter(|n| n.kind() == ",");
+                        covered_until = separator.map_or(item.end_byte(), |n| n.end_byte());
+                        ranges.push((node.start_byte(), covered_until));
+                        break;
+                    }
+                    next = item.next_named_sibling();
                 }
             }
-            _ => cursor += 1,
         }
-    }
-
-    None
-}
-
-fn skip_rust_non_code_token(bytes: &[u8], cursor: usize) -> Option<usize> {
-    if cursor + 1 < bytes.len() && bytes[cursor] == b'/' && bytes[cursor + 1] == b'/' {
-        return Some(skip_line_comment(bytes, cursor + 2));
-    }
-
-    if cursor + 1 < bytes.len() && bytes[cursor] == b'/' && bytes[cursor + 1] == b'*' {
-        return Some(skip_block_comment(bytes, cursor + 2));
-    }
-
-    if let Some((prefix_len, hash_count)) = raw_string_start(bytes, cursor) {
-        return Some(skip_raw_string(bytes, cursor + prefix_len, hash_count));
-    }
-
-    if bytes[cursor] == b'"' {
-        return Some(skip_quoted_string(bytes, cursor + 1));
-    }
-
-    None
-}
-
-fn skip_line_comment(bytes: &[u8], mut cursor: usize) -> usize {
-    while cursor < bytes.len() && bytes[cursor] != b'\n' {
-        cursor += 1;
-    }
-    cursor
-}
-
-fn skip_block_comment(bytes: &[u8], mut cursor: usize) -> usize {
-    let mut depth = 1usize;
-
-    while cursor + 1 < bytes.len() {
-        match (bytes[cursor], bytes[cursor + 1]) {
-            (b'/', b'*') => {
-                depth += 1;
-                cursor += 2;
-            }
-            (b'*', b'/') => {
-                depth -= 1;
-                cursor += 2;
-                if depth == 0 {
-                    return cursor;
-                }
-            }
-            _ => cursor += 1,
+        if node.end_byte() > covered_until && cursor.goto_first_child() {
+            continue;
         }
-    }
-
-    bytes.len()
-}
-
-fn skip_quoted_string(bytes: &[u8], mut cursor: usize) -> usize {
-    while cursor < bytes.len() {
-        match bytes[cursor] {
-            b'\\' => cursor = (cursor + 2).min(bytes.len()),
-            b'"' => return cursor + 1,
-            _ => cursor += 1,
-        }
-    }
-
-    bytes.len()
-}
-
-fn raw_string_start(bytes: &[u8], cursor: usize) -> Option<(usize, usize)> {
-    let mut pos = cursor;
-
-    if bytes.get(pos) == Some(&b'b') {
-        pos += 1;
-    }
-
-    if bytes.get(pos) != Some(&b'r') {
-        return None;
-    }
-    pos += 1;
-
-    let hash_start = pos;
-    while bytes.get(pos) == Some(&b'#') {
-        pos += 1;
-    }
-
-    if bytes.get(pos) != Some(&b'"') {
-        return None;
-    }
-
-    Some((pos + 1 - cursor, pos - hash_start))
-}
-
-fn skip_raw_string(bytes: &[u8], mut cursor: usize, hash_count: usize) -> usize {
-    while cursor < bytes.len() {
-        if bytes[cursor] == b'"' {
-            let end_hashes = cursor + 1 + hash_count;
-            if end_hashes <= bytes.len()
-                && bytes[cursor + 1..end_hashes]
-                    .iter()
-                    .all(|byte| *byte == b'#')
-            {
-                return end_hashes;
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return ranges;
             }
         }
-        cursor += 1;
     }
+}
 
-    bytes.len()
+fn positive_test_attribute(item: tree_sitter::Node<'_>, code: &str) -> bool {
+    let tokens = code[item.byte_range()]
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace());
+    if tokens.clone().eq(b"#[cfg(test)]".iter().copied()) || tokens.eq(b"#[test]".iter().copied()) {
+        return true;
+    }
+    let Some(attribute) = item.named_child(0) else {
+        return false;
+    };
+    let Some(arguments) = attribute.child_by_field_name("arguments") else {
+        return false;
+    };
+    let token = |node: tree_sitter::Node<'_>| &code[node.byte_range()];
+    if attribute.named_child(0).map(token) != Some("cfg")
+        || arguments.named_child(0).map(token) != Some("all")
+    {
+        return false;
+    }
+    let Some(predicates) = arguments.named_child(1) else {
+        return false;
+    };
+    let mut cursor = predicates.walk();
+    let mut terms = predicates.named_children(&mut cursor);
+    terms.any(|p| {
+        token(p) == "test"
+            && code[predicates.start_byte()..p.start_byte()]
+                .trim_end()
+                .ends_with(['(', ','])
+            && code[p.end_byte()..predicates.end_byte()]
+                .trim_start()
+                .starts_with([',', ')'])
+    })
 }
 
 /// Check if a file is a security rule definition or exemplar file.
@@ -2666,6 +2539,29 @@ token = secrets.token_hex(32)
     }
 
     #[test]
+    fn inventory_test_filter_matches_conventional_tests_and_keeps_production_inputs() {
+        for path in [
+            "scripts/test-installed-npm.py",
+            "scripts/test-installer.sh",
+            "auth.test.mjs",
+            "client.spec.cts",
+            "login_spec.rb",
+            "login_test.dart",
+            "AccountTest.kt",
+        ] {
+            assert!(is_test_file(path), "{path}");
+        }
+        for path in [
+            "infra/test_endpoint.tf",
+            "src/security/vulnerable_versions.rs",
+            "src/Contest.java",
+            "scripts/test-credentials.pem",
+        ] {
+            assert!(!is_test_file(path), "{path}");
+        }
+    }
+
+    #[test]
     fn test_is_test_file_rust() {
         assert!(is_test_file("src/foo_test.rs"));
         assert!(is_test_file("src/integration_tests.rs"));
@@ -2730,6 +2626,7 @@ token = secrets.token_hex(32)
         // Security test sample directories
         assert!(is_test_file("src/security/vulnerable.ts"));
         assert!(is_test_file("project/vulnerable/sample.py"));
+        assert!(is_test_file("src/crypto_inventory/tests.rs"));
         // Files named vulnerable.*
         assert!(is_test_file("vulnerable.php"));
         assert!(is_test_file("src/vulnerable.java"));
@@ -2762,6 +2659,54 @@ pub fn real_after() {}
         assert!(stripped.contains("pub fn real_after"));
         assert!(!stripped.contains("vulnerable_example"));
         assert!(!stripped.contains("SELECT * FROM users"));
+    }
+
+    #[test]
+    fn inline_test_filter_preserves_production_conditionals_and_string_examples() {
+        let code = r##"
+const DOC: &str = "#[cfg(test)]";
+#[cfg(not(test))]
+fn production() {}
+#[cfg(feature = "latest")]
+fn optional() {}
+#[cfg(test)]
+// Comments can separate the attribute from its item.
+#[inline]
+fn test_only() { let note = "π"; }
+#[cfg(all(feature = "native", test))]
+mod feature_fixtures {}
+"##;
+        let stripped = strip_inline_test_code("src/lib.rs", code);
+        assert!(stripped.contains("fn production()"));
+        assert!(stripped.contains("fn optional()"));
+        assert!(stripped.contains("const DOC"));
+        assert!(!stripped.contains("fn test_only()"));
+        assert!(!stripped.contains("feature_fixtures"));
+        assert_eq!(stripped.len(), code.len());
+        assert_eq!(stripped.lines().count(), code.lines().count());
+    }
+
+    #[test]
+    fn filtering_cfg_fields_preserves_valid_rust_and_byte_locations() {
+        let source = r#"
+struct Item { real: u8, #[cfg(test)] sample: u8, }
+fn make() -> Item { Item { real: 1, #[cfg(test)] sample: 2, } }
+"#;
+        let filtered = strip_inline_test_code("item.rs", source);
+        assert_eq!(filtered.len(), source.len());
+        assert!(!filtered.contains("sample"));
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        assert!(
+            !parser
+                .parse(&*filtered, None)
+                .unwrap()
+                .root_node()
+                .has_error(),
+            "{filtered}"
+        );
     }
 
     #[test]

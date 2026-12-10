@@ -7,7 +7,7 @@
 [![Tests](https://img.shields.io/badge/tests-passing-brightgreen.svg)](https://github.com/postrv/narsil-mcp)
 [![MCP](https://img.shields.io/badge/MCP-compatible-blue.svg)](https://modelcontextprotocol.io)
 
-A Rust-powered MCP (Model Context Protocol) server providing AI assistants with deep code understanding. Its catalogue includes 93 tools, with availability determined by the transport, preset and enabled features.
+A Rust-powered MCP (Model Context Protocol) server providing AI assistants with deep code understanding. Its catalogue includes 95 tools, with availability determined by the transport, preset and enabled features.
 
 ## Why narsil-mcp?
 
@@ -27,7 +27,7 @@ A Rust-powered MCP (Model Context Protocol) server providing AI assistants with 
 - **Code Intelligence** - Symbol extraction, semantic search, call graph analysis
 - **Neural Semantic Search** - Find similar code using embeddings (Voyage AI, OpenAI)
 - **Security Analysis** - Taint analysis, vulnerability scanning, OWASP/CWE coverage
-- **Supply Chain Security** - SBOM generation, dependency auditing, license compliance
+- **Supply Chain Security** - Recursive SBOMs, cryptography inventories, PQC migration priorities, dependency auditing and license checks
 - **Advanced Analysis** - Control flow graphs, data flow analysis, dead code detection
 
 ### Why Choose narsil-mcp?
@@ -712,7 +712,7 @@ The repository contains experimental WebAssembly source and a local build script
 the 1.7.1 CLI release. The WASM build and examples are not covered by its release
 qualification. See [docs/wasm.md](docs/wasm.md) for the experimental source workflow.
 
-## Available Tools (93)
+## Available Tools (95)
 
 ### Repository & File Management
 
@@ -834,10 +834,14 @@ Rule scans read the indexed version of each source file in scope. Project ignore
 
 | Tool | Description |
 |------|-------------|
-| `generate_sbom` | Generate SBOM (CycloneDX/SPDX/JSON) |
+| `generate_sbom` | Inventory nested software manifests and locks across 14 ecosystems in CycloneDX, SPDX or JSON |
+| `generate_cbom` | Generate a CycloneDX 1.6 cryptography inventory from 17 programming languages, Bash/Zsh scripts, IaC, proxies, SSH and certificates |
+| `prioritize_pqc_migration` | Rank post-quantum migration work with summary, rationale, remediation and source locations |
 | `check_dependencies` | Check for known vulnerabilities (OSV database) |
 | `check_licenses` | Analyze licenses for compliance issues |
 | `find_upgrade_path` | Find safe upgrade paths for vulnerable deps |
+
+For supported manifest formats, Terraform and certificate coverage, example tool calls and the PQC priority rubric, see [Software and cryptography inventories](docs/software-and-crypto-inventory.md).
 
 ### Git Integration (requires `--git`)
 

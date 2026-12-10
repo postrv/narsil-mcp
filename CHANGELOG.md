@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.0] - 2026-12-10
+
+### Added
+
+- `generate_cbom` inventories cryptographic algorithms, protocols, public X.509 certificates, OpenSSH public keys, and known cryptography libraries as CycloneDX 1.6 JSON (`primitive`, `parameterSetIdentifier`, `cryptoFunctions`, `nistQuantumSecurityLevel`, and standard `oid`s) across **17 programming languages and shell** (C, C++, C#, Dart, Elixir, Go, Java, JavaScript, TypeScript, Kotlin, PHP, Python, Ruby, Rust, Scala, Swift, Zig, Bash/Zsh), **IaC** (Terraform HCL/JSON for AWS/GCP/Azure/Vault/TLS, CloudFormation, Azure Bicep, Kubernetes cert-manager, Traefik, Envoy and Ingress NGINX settings, Dockerfiles), and **server/transport configs** (Nginx, Apache, HAProxy, OpenSSH, OpenSSL, Caddy).
+- `prioritize_pqc_migration` ranks cryptographic findings into role-specific post-quantum migration and verification actions (Priority 1: classical key establishment, public-key encryption, possible firmware, boot or hardware trust anchors; Priority 2: classical signatures, unmapped public keys, pre-standard PQC evidence, deprecated SSL/TLS protocols; Priority 3: unresolved settings, TLS policies, cryptographic libraries) with a `summary` block, `inventory_only` classification (including hybrid PQC and weak classical ciphers/hashes), and CBOM `bom_ref` links.
+
+### Changed
+
+- `generate_sbom` recursively discovers nested manifests and lockfiles across **14 package ecosystems** (Cargo, npm/Yarn Classic & Berry/pnpm v6 & v9/Bun, PyPI/uv/Poetry/Pipenv, Go, Maven/Gradle/Version Catalogs, NuGet, Composer, RubyGems, SwiftPM, Pub/Dart, Hex/Elixir, CocoaPods, Conan, and vcpkg). Reports include manifest provenance, declaration versus lockfile evidence, accurate SHA-256/SHA-384/SHA-512 checksums across CycloneDX 1.5 and SPDX 2.3, and explicit coverage gaps without false gaps on dependency-free manifests. [Inventory guide](docs/software-and-crypto-inventory.md)
+
+### Fixed
+
+- The Git Bash installer can extract the verified Windows ZIP on systems that ship without `unzip`.
+
 ## [1.8.0] - 2026-12-08
 
 ### Added

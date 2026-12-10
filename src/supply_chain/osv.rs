@@ -107,7 +107,15 @@ fn ecosystem_name(ecosystem: Ecosystem) -> Option<&'static str> {
         Ecosystem::Go => "Go",
         Ecosystem::Maven => "Maven",
         Ecosystem::NuGet => "NuGet",
-        Ecosystem::Unknown => return None,
+        Ecosystem::Unknown
+        | Ecosystem::Composer
+        | Ecosystem::RubyGems
+        | Ecosystem::Swift
+        | Ecosystem::Pub
+        | Ecosystem::Hex
+        | Ecosystem::CocoaPods
+        | Ecosystem::Conan
+        | Ecosystem::Vcpkg => return None,
     })
 }
 

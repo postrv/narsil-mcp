@@ -290,7 +290,7 @@ async fn test_security_focused_preset() -> Result<()> {
     let enabled_tools = filter.get_enabled_tools();
 
     // Security preset should have ~28 tools
-    // Security (9) + SupplyChain (4) + Analysis (11) + Repository basics (4)
+    // Security (9) + SupplyChain (6) + Analysis (11) + Repository basics (4)
     assert!(
         enabled_tools.len() >= 26 && enabled_tools.len() <= 36,
         "Security preset should have 26-36 tools, got {}",
@@ -304,6 +304,8 @@ async fn test_security_focused_preset() -> Result<()> {
 
     // Supply chain tools should be enabled
     assert!(enabled_tools.contains(&"generate_sbom"));
+    assert!(enabled_tools.contains(&"generate_cbom"));
+    assert!(enabled_tools.contains(&"prioritize_pqc_migration"));
     assert!(enabled_tools.contains(&"check_dependencies"));
 
     // Analysis tools should be enabled
@@ -527,7 +529,7 @@ async fn test_feature_flag_validation() -> Result<()> {
 #[tokio::test]
 async fn test_metadata_completeness() -> Result<()> {
     // Verify all tools in TOOL_METADATA have required fields
-    assert_eq!(TOOL_METADATA.len(), 93, "Expected 93 tools in metadata");
+    assert_eq!(TOOL_METADATA.len(), 95, "Expected 95 tools in metadata");
 
     for (name, meta) in TOOL_METADATA.iter() {
         // Name should match key

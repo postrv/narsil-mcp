@@ -18,11 +18,14 @@ Perform a comprehensive supply chain security analysis on a repository.
 
 5. **Check license compliance**: Use `check_licenses` to identify license issues. If the user specifies a project license, pass it via `project_license`.
 
-6. **Summarize findings**:
+6. Generate a cryptography inventory with `generate_cbom`. Read its coverage notes, then call `prioritize_pqc_migration` for migration actions and their supporting locations.
+
+7. **Summarize findings**:
    - Total dependencies (direct and transitive)
    - Vulnerable dependencies with severity breakdown
    - Available safe upgrades
    - License compatibility issues
+   - Cryptographic migration priorities and unresolved deployment settings
    - Recommended actions prioritized by risk
 
 ## Arguments

@@ -1,6 +1,6 @@
 /// Tool Metadata Registry
 ///
-/// This module provides comprehensive metadata for all 93 MCP tools,
+/// This module provides comprehensive metadata for all 95 MCP tools,
 /// including categorization, performance indicators, required feature flags,
 /// and JSON schemas.
 use lazy_static::lazy_static;
@@ -1367,11 +1367,11 @@ lazy_static! {
             aliases: vec!["fix", "remediation"],
         });
 
-        // ===== Supply Chain Tools (4) =====
+        // ===== Supply Chain Tools (6) =====
 
         map.insert("generate_sbom", ToolMetadata {
             name: "generate_sbom",
-            description: "Generate a Software Bill of Materials (SBOM) for a project. Supports CycloneDX and SPDX formats. Parses Cargo.toml, package.json, requirements.txt, and go.mod.",
+            description: "Generate a recursive Software Bill of Materials (SBOM) with manifest provenance and coverage gaps in CycloneDX, SPDX or JSON.",
             category: ToolCategory::SupplyChain,
             tags: ["sbom", "dependencies", "supply-chain", "bom"].iter().copied().collect(),
             stability: StabilityLevel::Stable,
@@ -1389,6 +1389,32 @@ lazy_static! {
             requires_api_key: false,
             aliases: vec!["sbom", "bom", "dependencies_list"],
         });
+
+        for (name, description, alias) in [
+            ("generate_cbom", "Inventory cryptographic algorithms and protocols in source and infrastructure as CycloneDX JSON, with file and line evidence and coverage gaps.", "cbom"),
+            ("prioritize_pqc_migration", "Rank static cryptographic evidence for post-quantum migration. Returns JSON with priorities, rationale, recommended actions and source locations.", "pqc_migration"),
+        ] {
+            map.insert(name, ToolMetadata {
+                name,
+                description,
+                category: ToolCategory::SupplyChain,
+                tags: ["cryptography", "pqc", "supply-chain", "inventory"].iter().copied().collect(),
+                stability: StabilityLevel::Stable,
+                performance: PerformanceImpact::High,
+                required_flags: HashSet::new(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "repo": {"type": "string", "description": "Registered repository name"},
+                        "compact": {"type": "boolean", "default": false, "description": "Emit minified JSON"},
+                        "exclude_tests": {"type": "boolean", "default": true, "description": "Skip recognized test fixtures and inline Rust test code"}
+                    },
+                    "required": ["repo"]
+                }),
+                requires_api_key: false,
+                aliases: vec![alias],
+            });
+        }
 
         map.insert("check_dependencies", ToolMetadata {
             name: "check_dependencies",

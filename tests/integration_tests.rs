@@ -18,6 +18,10 @@ struct TestMcpServer {
 impl TestMcpServer {
     /// Start a new MCP server instance with a test repository
     fn start_with_repo(repo_path: &Path) -> Result<Self> {
+        Self::start_with_args(repo_path, &[])
+    }
+
+    fn start_with_args(repo_path: &Path, args: &[&str]) -> Result<Self> {
         let temp_dir = TempDir::new()?;
         let mut process = Command::new(env!("CARGO_BIN_EXE_narsil-mcp"))
             .env("HOME", temp_dir.path())
@@ -27,6 +31,7 @@ impl TestMcpServer {
             .arg(temp_dir.path().join("cache"))
             .arg("--repos")
             .arg(repo_path)
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -255,6 +260,90 @@ fn test_tools_list() -> Result<()> {
     assert!(tool_names.contains(&"get_dependencies"));
     assert!(tool_names.contains(&"reindex"));
 
+    Ok(())
+}
+
+#[test]
+fn inventory_tools_cover_nested_manifests_and_infrastructure_over_stdio() -> Result<()> {
+    let repo = TestRepo::new()?;
+    let root = repo.path();
+    std::fs::create_dir_all(root.join("services/payments/infra"))?;
+    std::fs::create_dir_all(root.join("services/mobile"))?;
+    std::fs::create_dir_all(root.join("deploy"))?;
+    std::fs::write(
+        root.join("services/payments/package.json"),
+        r#"{"dependencies":{"left-pad":"1.3.0","tweetnacl":"^1.0.3"}}"#,
+    )?;
+    std::fs::write(
+        root.join("services/payments/infra/main.tf"),
+        "resource \"tls_private_key\" \"cert\" {\n  algorithm = \"RSA\"\n}\n",
+    )?;
+    std::fs::write(
+        root.join("services/mobile/Package.resolved"),
+        r#"{"version":2,"pins":[{"identity":"swift-crypto","location":"https://github.com/apple/swift-crypto.git","state":{"version":"3.10.0"}}]}"#,
+    )?;
+    std::fs::write(
+        root.join("deploy/nginx.conf"),
+        "ssl_protocols TLSv1.2 TLSv1.3;\nssl_ecdh_curve X25519MLKEM768:X25519;\n",
+    )?;
+    let server = TestMcpServer::start_with_args(root, &["--preset", "security-focused"])?;
+    let name = root.file_name().unwrap().to_str().unwrap();
+    let args = json!({"repo": name, "compact": true});
+    let tools = server.send_request("tools/list", json!({}))?;
+    for tool in ["generate_sbom", "generate_cbom", "prioritize_pqc_migration"] {
+        assert!(
+            tools["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == tool),
+            "missing {tool}"
+        );
+        let response = server.call_tool(tool, args.clone())?;
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .expect("tool response");
+        if tool == "generate_sbom" {
+            assert!(
+                !text.contains("v0.0.0"),
+                "unknown root version was invented"
+            );
+            assert!(
+                text.contains("left-pad")
+                    && text.contains("services/payments/package.json")
+                    && text.contains("pkg:swift/github.com/apple/swift-crypto@3.10.0"),
+                "{text}"
+            );
+        } else {
+            let document: Value = serde_json::from_str(text)?;
+            assert!(document.is_object());
+            assert!(
+                text.contains("pkg:npm/tweetnacl")
+                    && text.contains("services/payments/package.json")
+                    && text.contains("pkg:swift/github.com/apple/swift-crypto@3.10.0"),
+                "{text}"
+            );
+            assert!(
+                text.contains("services/payments/infra/main.tf")
+                    && text.contains("RSA")
+                    && text.contains("X25519MLKEM768"),
+                "{text}"
+            );
+            if tool == "generate_cbom" {
+                assert_eq!(document["bomFormat"], "CycloneDX");
+                assert!(document["components"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c["type"] == "cryptographic-asset"));
+            } else {
+                assert!(document["summary"]["total_actions"].as_u64().unwrap() >= 3);
+                assert_eq!(document["summary"]["pqc_observed_assets"], 1);
+            }
+        }
+    }
+    let outside = server.call_tool("generate_cbom", json!({"repo": "unregistered-repo"}))?;
+    assert!(outside["error"].is_object() || outside["result"]["isError"] == true);
     Ok(())
 }
 

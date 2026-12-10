@@ -50,7 +50,7 @@ narsil-mcp --repos ~/project
 export NARSIL_PRESET=balanced
 narsil-mcp --repos ~/project --git --call-graph
 
-# Apply full preset (all 90 tools)
+# Apply full preset (all available tools)
 export NARSIL_PRESET=full
 narsil-mcp --repos ~/project --git --call-graph --neural
 ```
@@ -294,14 +294,14 @@ narsil-mcp --repos ~/project --git --call-graph
 - Research and exploration
 
 **Includes:**
-- ALL 90 tools
+- All available tools
 - All search modes (including neural with `--neural`)
 - Full security scanning
 - Supply chain analysis
 - Remote GitHub repository support (with `--remote`)
 - All code analysis features
 
-**Expected tool count:** 50-60 tools without flags, 90 tools with all flags
+**Expected tool count:** Depends on enabled features and transport
 
 **Usage:**
 ```bash
@@ -325,7 +325,7 @@ narsil-mcp --repos ~/project --git --call-graph --neural --remote
 - Repository and file operations
 - Symbol search for vulnerable patterns
 - Security scanning (OWASP Top 10, CWE Top 25, secrets, crypto)
-- Supply chain analysis (SBOM, vulnerabilities, licenses)
+- Supply chain analysis (SBOM, CBOM, PQC priorities, vulnerabilities, licenses)
 - Taint analysis and type checking
 - Git integration for tracking vulnerability introduction
 
@@ -513,7 +513,7 @@ narsil-mcp config export --resolved
 
 ## Categories
 
-narsil-mcp organizes its 90 tools into 12 categories:
+narsil-mcp organizes its tools into 12 categories:
 
 ### Repository (10 tools)
 
@@ -576,11 +576,12 @@ Security vulnerability scanning:
 
 **Enabled by default**
 
-### SupplyChain (4 tools)
+### SupplyChain (6 tools)
 
 Supply chain analysis:
-- `generate_sbom`, `check_dependencies`, `check_licenses`
-- `find_upgrade_path`
+
+- `generate_sbom`, `generate_cbom`, `prioritize_pqc_migration`
+- `check_dependencies`, `check_licenses`, `find_upgrade_path`
 
 **Optional** (can be slow, disabled in minimal/balanced presets)
 

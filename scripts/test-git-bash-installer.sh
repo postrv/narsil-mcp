@@ -19,11 +19,18 @@ archive="narsil-mcp-${version}-${platform}.zip"
 cp "$binary" "$work/$BINARY_NAME"
 (
     cd "$work"
-    cmake -E tar cf "$archive" --format=zip "$BINARY_NAME"
+    mkdir nested
+    printf 'nested decoy' > "nested/$BINARY_NAME"
+    cmake -E tar cf "$archive" --format=zip "nested/$BINARY_NAME" "$BINARY_NAME"
     sha256sum "$archive" > "$archive.sha256"
 )
 curl() { cp "$work/${2##*/}" "$4"; }
 install_from_source() { echo 'Unexpected source fallback' >&2; return 1; }
+# Git Bash can ship GNU tar without unzip. The Windows ZIP reader lives in System32.
+tar() { echo 'Unexpected PATH tar' >&2; return 1; }
+unzip() { echo 'unzip: command not found' >&2; return 127; }
+export SYSTEMROOT="${SYSTEMROOT:-${SystemRoot:-${WINDIR:-${windir:?Windows system directory is required}}}}"
+unset SystemRoot WINDIR windir
 
 install_binary "$platform" "$version"
 installed="$INSTALL_DIR/$BINARY_NAME"
@@ -38,4 +45,15 @@ grep -Fq 'Release archive checksum mismatch' "$work/failure.log"
 cmp "$binary" "$installed"
 reported=$("$installed" --version)
 test "${reported%$'\r'}" = "narsil-mcp ${version#v}"
-printf 'PASS Git Bash installed the Windows release ZIP and preserved it after a checksum failure\n'
+
+(
+    cd "$work"
+    cmake -E tar cf "$archive" --format=zip "nested/$BINARY_NAME"
+    sha256sum "$archive" > "$archive.sha256"
+)
+if install_binary "$platform" "$version" > "$work/failure.log" 2>&1; then
+    echo 'Installed a Windows archive without the root executable' >&2
+    exit 1
+fi
+cmp "$binary" "$installed"
+printf 'PASS Git Bash installed the root Windows ZIP member and preserved it after checksum and extraction failures\n'
