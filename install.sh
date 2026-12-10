@@ -77,6 +77,26 @@ get_latest_version() {
     fi
 }
 
+# Stream the root executable from a Windows release ZIP.
+extract_windows_binary() (
+    local windows_root="${SystemRoot:-${SYSTEMROOT:-${windir:-${WINDIR:-}}}}" system_tar=''
+    case "$windows_root" in
+        /*|[[:alpha:]]:[/\\]*|\\\\*)
+            system_tar=$(cygpath -u "$windows_root/System32/tar.exe") || system_tar=''
+            ;;
+    esac
+    cd -- "$1" || return 1
+    if [ -x "$system_tar" ]; then
+        # Git Bash's PATH tar can be GNU tar. Windows ships the ZIP-capable bsdtar.
+        "$system_tar" --no-recursion -xqOf archive -- "$BINARY_NAME"
+    elif command -v unzip >/dev/null; then
+        unzip -p archive "$BINARY_NAME"
+    else
+        echo 'Windows ZIP extraction requires System32/tar.exe or unzip' >&2
+        return 1
+    fi
+)
+
 # Download and install
 install_binary() (
     local target="$1" version="$2" extension="tar.gz"
@@ -109,7 +129,7 @@ install_binary() (
     fi
 
     if [ "$IS_WINDOWS" = true ]; then
-        unzip -p "$tmpdir/archive" "$BINARY_NAME" > "$tmpdir/$BINARY_NAME" || return 1
+        extract_windows_binary "$tmpdir" > "$tmpdir/$BINARY_NAME" || return 1
     else
         tar -xzOf "$tmpdir/archive" "$BINARY_NAME" > "$tmpdir/$BINARY_NAME" || return 1
     fi

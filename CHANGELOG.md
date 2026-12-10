@@ -16,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `generate_sbom` recursively discovers nested manifests and lockfiles across **14 package ecosystems** (Cargo, npm/Yarn Classic & Berry/pnpm v6 & v9/Bun, PyPI/uv/Poetry/Pipenv, Go, Maven/Gradle/Version Catalogs, NuGet, Composer, RubyGems, SwiftPM, Pub/Dart, Hex/Elixir, CocoaPods, Conan, and vcpkg). Reports include manifest provenance, declaration versus lockfile evidence, accurate SHA-256/SHA-384/SHA-512 checksums across CycloneDX 1.5 and SPDX 2.3, and explicit coverage gaps without false gaps on dependency-free manifests. [Inventory guide](docs/software-and-crypto-inventory.md)
 
+### Fixed
+
+- The Git Bash installer can extract the verified Windows ZIP on systems that ship without `unzip`.
+
 ## [1.8.0] - 2026-12-08
 
 ### Added
